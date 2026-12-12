@@ -1,0 +1,64 @@
+# Long conversations: up to 1,048,576 tokens (`CONTEXT=1M`)
+
+Kimi K3.1 Pro reads up to 1,048,576 tokens (its `max_position_embeddings`). The profiles serve conversations of up to
+262,144 tokens. `CONTEXT=1M` raises that to the model's own limit; the default stays 262,144.
+
+Tags: [code] read in the source; [log] an engine's own start-up line; [calc] arithmetic on those; [meas] measured;
+[est] an estimate, not yet measured.
+
+## 1. The switch
+
+`CONTEXT=1M` in `config.env` or the environment of `engine/k31.sh up`. It changes two things: the longest request
+(`MAXLEN` 1,048,576) and where the drafter keeps its keys and values (host memory instead of GPU memory,
+`K31_DRAFT_KV_HOST=1`, section 3). The model's own numbers do not change. What it costs: the GPU memory for one such
+conversation (the profiles' 16 GiB of KV memory become 19, 21 with images: that much less stays free while serving),
+23 GiB of host memory, pinned, and a little decode speed at every length (section 4).
+
+`KV_FORMAT` names how the sparse attention's keys are kept: `fp8`, the default, as before (the other formats of the
+two-station version are not built here yet).
+
+## 2. Where the keys and values go
+
+vLLM keeps the cache in blocks of 16,384 tokens; one block holds every layer's pages for those tokens [log]:
+
+| part | per token | per block |
+|---|---|---|
+| sparse attention latent and its rope part, 24 layers (FP8) | 24 x 576 B | 24 x 9,437,184 B |
+| index keys, 24 layers (FP8 and a 4-byte scale) | 24 x 132 B | 24 x 2,162,688 B |
+| the drafter's keys and values, 5 layers (BF16) | 5 x 4,096 B | 5 x 67,108,864 B |
+| together | 37,472 B | 613,941,248 B (614,135,808 with vLLM's alignment) |
+
+The linear-attention layers keep 69 x 6,807,552 B of state a conversation (469.7 MB), in 3 blocks whatever its length.
+16 GiB of KV memory are 27 blocks; a 262,144-token conversation takes 16 + 3. A conversation of 1,048,576 tokens would
+take 64 + 3 and the block vLLM keeps back: 38.9 GiB. The drafter's part is 55% of every block, though its attention reads
+only its last 2,048 tokens.
+
+## 3. The drafter's keys and values in host memory (`K31_DRAFT_KV_HOST=1`)
+
+`engine/k31_engine/draftkv.py`. The drafter's five layers keep the block table of the sparse attention's layers (the
+same blocks and prefix-cache hits); only their pages leave the GPU block, for one region of pinned host memory with the
+same block numbers, which the GPU reads and writes in place over the C2C link (as the embedding table is read). A GPU
+block then holds 278,396,928 B (63,191 tokens a GiB instead of 28,655); the linear-attention states go into 2 groups, 6
+of the smaller blocks a conversation. A 1M conversation needs 71 blocks with the one kept back: 19 GiB of KV memory
+(21 with images, whose 2 GiB come out of it). The KV store in host memory (`KV_HOST_GB`) is sized after the drafter's
+region and keeps each block's drafter pages beside its GPU pages, so a conversation it brings back drafts as before.
+The drafter computes the same values and reads them back unchanged: its drafts, and every answer, are the same. Each
+drafting pass reads its window, 42 MB for one conversation, over C2C instead of from GPU memory [est: 0.05-0.2 ms a
+step]; prompts write 20 KB a token to host memory.
+
+## 4. Speed at long context [est]
+
+What grows with the context at decode is the index branch: it scores every earlier key in each of the 24 sparse layers
+(132 B a key: 138 MB a layer at 1M) and selects the best 2,048; the sparse attention and the linear-attention layers do
+not grow. At 1M that adds about 1-2 ms to a step: 82-95% of the short-context speed. A prompt's index branch is
+quadratic: each token scores every earlier one; a 1M prompt reads at about 3,000-3,600 tokens a second on average, 5-6
+minutes.
+
+## 5. Checks
+
+`engine/tests/test_draftkv_cpu.py` runs vLLM's own planning and allocation code on the CPU: vLLM's start-up numbers are
+reproduced (20 GiB: 34 blocks, "469,099 tokens, 1.79x" at 262,144), then the patched layout (77 blocks in 20 GiB, 61 in
+16), the drafter's views in the host region and the KV store's two regions.
+`engine/tests/test_k31sh_context.sh`: `k31.sh`'s commands with `CONTEXT` and `KV_FORMAT` (unset: byte for byte as before).
+A measuring run (one station) checks needles at 10, 50 and 90% of prompts of 256K, 512K and 1M tokens, the decode speed
+at those lengths, the GPU memory while the 1M prompt is read, and rot32 and the long prompts' closeness against 1.9's.
