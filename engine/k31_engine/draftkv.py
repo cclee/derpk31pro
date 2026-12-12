@@ -248,7 +248,8 @@ def patch_worker(module) -> None:
         kbs = kernel_block_sizes[gid] if kernel_block_sizes is not None and gid < len(kernel_block_sizes) else None
         views = create_kv_cache_views(view, spec, nb, layout, tensor, kernel_block_size=kbs)
         kv.update(zip(names, views))
-        if os.environ.get("K31_KV_HOST", "0") == "1":
+        if os.environ.get("K31_KV_HOST", "0") == "1" and \
+                not any(x.layers == tensor.layers for x in kv_cache_config.kv_cache_tensors):
             # the KV store in host memory (kvtier.py, vLLM's offload connector) registers its regions from the config's
             # tensors after this allocation: with this one listed too, it stores and loads a block's drafter row beside
             # its GPU row (a returning conversation finds its drafter's window again)
