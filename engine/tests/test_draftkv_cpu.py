@@ -51,7 +51,7 @@ STATE = 7 * 36864 * 2 + 96 * 128 * 128 * 4
 LAYOUT = KVCacheLayout.BLHNC
 
 
-def specs(draft=True, kda_spec=1):
+def specs(draft=True, kda_spec=1, ddtype=torch.bfloat16):
     s = {}
     for i in range(24):
         L = 4 * (i + 1)
@@ -67,7 +67,7 @@ def specs(draft=True, kda_spec=1):
     if draft:
         for i in range(5):
             s[f"draft.layers.{i}.self_attn.attn"] = FullAttentionSpec(block_size=BS, num_kv_heads=16, head_size=64,
-                                                                       dtype=torch.bfloat16)
+                                                                       dtype=ddtype)
     return s
 
 
@@ -90,9 +90,9 @@ def per_request(groups, c):
     return n
 
 
-def plan(maxlen, kv, draft=True):
+def plan(maxlen, kv, draft=True, ddtype=torch.bfloat16):
     c = cfg(maxlen)
-    g = P.get_kv_cache_groups(c, specs(draft))
+    g = P.get_kv_cache_groups(c, specs(draft, ddtype=ddtype))
     bpb = P._get_kv_cache_bytes_per_block(g, LAYOUT)
     conf = P.get_kv_cache_config_from_groups(c, g, (kv // bpb) * bpb)
     return c, g, bpb, conf
@@ -119,6 +119,14 @@ check(pr0 == 19 and int(conf0.num_blocks / pr0 * 262144) == 469099,
 c1 = cfg(1048576)
 check(per_request(g0, c1) == 67 and per_request(g0, c1) > conf0.num_blocks - 1,
       f"vLLM alone: a 1M request takes {per_request(g0, c1)} blocks (64 + 3) of 34: does not fit")
+# KV_DRAFT=fp8 (the speculative config's kv_cache_dtype fp8): the drafter's pages halve and vLLM's own grouping
+# needs 2 KDA groups once 69 states no longer fit in a block
+_, g0f, bpb0f, conf0f = plan(262144, 20 * GIB, ddtype=torch.uint8)
+pr0f = per_request(g0f, c)
+check(446169088 <= bpb0f < 446169088 + (1 << 20) and conf0f.num_blocks == 48 and pr0f == 22
+      and sorted(len(x.layer_names) for x in g0f if kind(x) == "kda") == [34, 35],
+      f"KV_DRAFT=fp8, vLLM alone: {bpb0f:,} B a block, 20 GiB = {conf0f.num_blocks} blocks, KDA in 2 groups, "
+      f"{pr0f} blocks a 262,144-token request (16 + 6): {conf0f.num_blocks / pr0f:.2f}x (BF16 drafter 1.79x)")
 small = 3                                              # (section 4's reference: the unpatched allocation of 3 blocks)
 conf_o = P.get_kv_cache_config_from_groups(c, g0, small * bpb0)
 kv0 = WU.allocate_kv_cache(conf_o, torch.device("cpu"), LAYOUT, None)
@@ -164,13 +172,20 @@ check(sorted(len(x.layer_names) for x in g3 if kind(x) == "kda") == [23, 23, 23]
       "K31_DRAFT_KV_HOST_KDA=vllm: vLLM's 3 KDA groups of 23 (9 blocks a conversation: 25 a 262,144-token request)")
 draftkv.KDA = "min"
 
+_, g1f, bpb1f, conf1f = plan(262144, 20 * GIB, ddtype=torch.uint8)
+hf = getattr(conf1f, draftkv.ATTR, None)
+check(bpb1f == bpb1 and conf1f.num_blocks == 77 and hf is not None and hf["page"] == 33554432
+      and hf["row"] == 167772160,
+      f"KV_DRAFT=fp8 with the patch: the GPU block as BF16's ({bpb1f:,} B, 77 blocks), the host row halves "
+      f"({hf and hf['row']:,} B)")
+
 # ---- 3. k31.sh's kv_layout against the planner
 k31 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "k31.sh")
 src = open(k31).read()
 py = src.split("<<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
 for kv, host, want in ((20 * GIB, "1", (conf1.num_blocks, 6)), (20 * GIB, "0", (conf0.num_blocks, 3)),
                        (22 * GIB, "1", None), (16 * GIB, "1", None)):
-    out = subprocess.run([sys.executable, "-I", "-", str(kv), "fp8", host, "1"], input=py, capture_output=True,
+    out = subprocess.run([sys.executable, "-I", "-", str(kv), "fp8", host, "1", "bf16"], input=py, capture_output=True,
                          text=True).stdout.split()
     bt, row, nb, kda, fit, dh = (int(x) for x in out)
     if want is not None:
@@ -184,6 +199,14 @@ for kv, host, want in ((20 * GIB, "1", (conf1.num_blocks, 6)), (20 * GIB, "0", (
         bpbk = P._get_kv_cache_bytes_per_block(P.get_kv_cache_groups(c2, specs()), LAYOUT)
         check(nb == kv // bpbk, f"k31.sh kv_layout {kv >> 30} GiB, host {host}: {nb} blocks (the planner {kv // bpbk}); "
               f"fit {fit:,} tokens ({'>= 1M' if fit >= 1048576 else '< 1M'})")
+
+for host, want_nb, want_row, want_kda in (("0", conf0f.num_blocks, 446169088, 6), ("1", conf1f.num_blocks, 278396928, 6)):
+    out = subprocess.run([sys.executable, "-I", "-", str(20 * GIB), "fp8", host, "1", "fp8"], input=py,
+                         capture_output=True, text=True).stdout.split()
+    bt, row, nb, kda, fit, dh = (int(x) for x in out)
+    check(nb == want_nb and row == want_row and kda == want_kda and dh == (nb * bt * 10240 if host == "1" else 0),
+          f"k31.sh kv_layout KV_DRAFT=fp8, host {host}: {nb} blocks of {row:,} B, {kda} KDA blocks, host "
+          f"{dh / GIB:.2f} GiB (the planner: {want_nb} blocks)")
 
 # ---- 4. allocation: the views (a CPU buffer in place of the pinned region)
 _reg = {}

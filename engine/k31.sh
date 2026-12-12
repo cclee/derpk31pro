@@ -12,7 +12,7 @@ D=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$D/.." && pwd)
 # Settings passed in the environment win over config.env and the profile (every variable can be overridden from the
 # environment): snapshot them before sourcing, re-apply after
-_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|ALLOC_CONF|HI2_DIR|KV_HOST_GB|KDA_RECOVER|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT)=' || true)
+_caller=$(export -p | grep -E '^declare -x (K31_[A-Z0-9_]*|DRAFT|DRAFT_FINAL|DRAFTS|DRAFT_REJECT|SPEC_EXTRA|KV_BYTES|MAXLEN|MAX_SEQS|MAX_BATCHED|GPU_UTIL|CPUS|BAND_CPUS|MEM_LIMIT|MEGAMOE_FORK|GEN_DEFAULTS|PREFIX_UNIT|ALLOC_CONF|HI2_DIR|KV_HOST_GB|KDA_RECOVER|VISION|VISION_GB|VISION_IMAGES|VISION_PATCHES|CONTEXT|KV_FORMAT|KV_DRAFT)=' || true)
 [ -f "$REPO/config.env" ] && . "$REPO/config.env"
 PROFILE=${2:-default}
 [ -f "$D/profiles/$PROFILE.env" ] && . "$D/profiles/$PROFILE.env"
@@ -85,7 +85,18 @@ case "$KV_FORMAT" in
   fp4|bf16) echo "KV_FORMAT=$KV_FORMAT is not built yet (docs/long-context.md); fp8 and fp8i4 are"; exit 1 ;;
   *) echo "KV_FORMAT=$KV_FORMAT: fp8 (the default), fp8i4, fp4 or bf16"; exit 1 ;;
 esac
-# kv_layout BYTES: the KV cache's layout in BYTES of GPU memory, as vLLM plans it (k31_engine/draftkv.py's docstring):
+# KV_DRAFT (docs/long-context.md, "The drafter's keys and values"): the DSpark drafter's keys and values. bf16 (the
+# default, as before: vLLM's choice for a GQA drafter beside this model's sparse attention); fp8: in FP8 (per-tensor
+# scale 1, the speculative config's kv_cache_dtype), half the bytes (5 layers x 2,048 B a token). The drafter only
+# proposes tokens that the model then checks, so the answers' distribution cannot change; how often its guesses are
+# taken can.
+KV_DRAFT=${KV_DRAFT:-bf16}
+case "$KV_DRAFT" in
+  bf16|fp8) ;;
+  *) echo "KV_DRAFT=$KV_DRAFT: bf16 (the default) or fp8"; exit 1 ;;
+esac
+# kv_layout BYTES: the KV cache's layout in BYTES of GPU memory, as vLLM plans it (k31_engine/draftkv.py's docstring;
+# the drafter's pages by KV_DRAFT):
 # "BLOCK_TOKENS ROW_BYTES BLOCKS KDA_BLOCKS FIT_TOKENS DRAFT_HOST_BYTES". A block of BLOCK_TOKENS tokens (16,384; 8,192
 # with BF16 latents) holds the 24 DSA layers' pages (latent and index key) and, unless K31_DRAFT_KV_HOST=1, the
 # drafter's (5 layers x 4,096 B); a conversation's KDA states (69 x 6,807,552 B) take 3 blocks a group, the groups as
@@ -93,16 +104,21 @@ esac
 # longest request that fits beside the block vLLM keeps back, in whole blocks; DRAFT_HOST_BYTES: the host memory the
 # drafter's pages take with K31_DRAFT_KV_HOST=1 (0 otherwise)
 kv_layout() {
-  python3 -I - "$1" "$KV_FORMAT" "${K31_DRAFT_KV_HOST:-0}" "$([ -n "${DRAFTS:-}" ] && [ -n "${DRAFT:-}" ] && echo 1)" <<'PYEOF'
+  python3 -I - "$1" "$KV_FORMAT" "${K31_DRAFT_KV_HOST:-0}" "$([ -n "${DRAFTS:-}" ] && [ -n "${DRAFT:-}" ] && echo 1)" "$KV_DRAFT" <<'PYEOF'
 import math, sys
 b, fmt, host, draft = int(sys.argv[1]), sys.argv[2], sys.argv[3] == "1", sys.argv[4] == "1"
+dbytes = 2048 if sys.argv[5] == "fp8" else 4096   # (a drafter layer's keys and values a token: 16 heads x 64 x 2)
 mla, idx = {"fp8": (576, 132), "fp8i4": (576, 68), "fp4": (352, 68), "bf16": (1152, 132)}[fmt]
 dsa = 24 * (mla + idx)
 states = 23 * 6807552                       # (vLLM's packed_dsa_block_size: a block row fits 23 KDA states)
 bt = 64 * (1 << (math.ceil(states / (64 * dsa)) - 1).bit_length())
-dr = 5 * 4096 if draft else 0
+dr = 5 * dbytes if draft else 0
 row = bt * (dsa + (0 if host else dr))
-groups = math.ceil(69 / max(row // 6807552, 1)) if host else 1
+# the KDA states in as few groups as fit in a block (vLLM's count where the drafter shares the block; draftkv's with
+# K31_DRAFT_KV_HOST=1); without a drafter vLLM splits them by the 24-layer pattern (at least 3 groups)
+groups = math.ceil(69 / max(row // 6807552, 1))
+if not host and not draft:
+    groups = max(groups, 3)
 blocks = int(b // (row * 1.001))           # (vLLM rounds a block up to its pages' alignment: 0.03% today)
 fit = max(blocks - 1 - 3 * groups, 0) * bt
 print(bt, row, blocks, 3 * groups, fit, blocks * bt * dr if host else 0)
@@ -311,6 +327,7 @@ up() {
   # the request's temperature, their logits cached for the verifier)
   # SPEC_EXTRA: more fields for the speculative config, e.g. '"enable_adaptive_verification":true' (vLLM sizes each
   # step's verify block from the drafter's confidence and a measured cost curve)
+  [ "$KV_DRAFT" = fp8 ] && SPEC_EXTRA="${SPEC_EXTRA:+$SPEC_EXTRA,}\"kv_cache_dtype\":\"fp8\""
   [ -n "${DRAFTS:-}" ] && SPEC_ARGS=(--speculative-config "{\"model\":\"/draft\",\"num_speculative_tokens\":$DRAFTS,\"method\":\"dspark\",\"draft_sample_method\":\"${DRAFT_SAMPLE:-probabilistic}\"${DRAFT_REJECT:+,\"rejection_sample_method\":\"$DRAFT_REJECT\"}${SPEC_EXTRA:+,$SPEC_EXTRA}}")
   # KDA_RECOVER (since 1.7 on by default): vLLM's RecoverSSM path for the linear-attention (KDA) layers
   # (--use-replayssm). A running conversation keeps one saved state instead of one per draft position: each decode

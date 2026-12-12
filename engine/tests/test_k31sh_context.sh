@@ -114,7 +114,17 @@ run i4 repo fast CONTEXT=1M KV_FORMAT=fp8i4
   && has "--kv-cache-memory-bytes 18253611008" && said "raised from the profile's 16 GiB to 17 GiB"; } \
   && pass "profile fast, CONTEXT=1M KV_FORMAT=fp8i4: vLLM's MXFP4 index keys, MAXLEN 1M, KV 16 -> 17 GiB (253,231,104-B blocks)" \
   || fail "i4 (rc $RC): $(echo "$OUT" | grep -iE 'CONTEXT|format' | tail -2 | tr '\n' ' ')"
-for bad in "CONTEXT=2M" "CONTEXT=512K" "KV_FORMAT=fp4" "KV_FORMAT=bf16" "KV_FORMAT=int3"; do
+run dr repo fast KV_DRAFT=fp8
+{ [ "$RC" = 0 ] && has '"kv_cache_dtype":"fp8"' && has "--max-model-len 262144" && has "--kv-cache-memory-bytes 17179869184" \
+  && ! host_on; } \
+  && pass "profile fast, KV_DRAFT=fp8: the speculative config's kv_cache_dtype fp8 (the drafter's keys and values in FP8), MAXLEN and KV as before" \
+  || fail "dr (rc $RC)"
+run dr1m repo fast CONTEXT=1M KV_DRAFT=fp8
+{ [ "$RC" = 0 ] && has '"kv_cache_dtype":"fp8"' && host_on && has "--kv-cache-memory-bytes 20401094656" && has "--memory 432g" \
+  && said "the drafter's keys and values in host memory (K31_DRAFT_KV_HOST=1): 12 GiB pinned"; } \
+  && pass "profile fast, CONTEXT=1M KV_DRAFT=fp8: KV 19 GiB, the drafter's host region halves (73 x 167,772,160 B: 12 GiB, the limit 432g)" \
+  || fail "dr1m (rc $RC): $(echo "$OUT" | grep -iE 'drafter|CONTEXT' | tail -2 | tr '\n' ' ')"
+for bad in "CONTEXT=2M" "CONTEXT=512K" "KV_FORMAT=fp4" "KV_FORMAT=bf16" "KV_FORMAT=int3" "KV_DRAFT=fp4" "KV_DRAFT=int8"; do
   run bad repo fast $bad
   { [ "$RC" != 0 ] && [ -z "$RUN" ]; } && pass "$bad: refused before anything starts ($(echo "$OUT" | tail -1 | cut -c1-90))" \
     || fail "$bad (rc $RC)"

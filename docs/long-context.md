@@ -51,6 +51,21 @@ The drafter computes the same values and reads them back unchanged: its drafts, 
 drafting pass reads its window, 42 MB for one conversation, over C2C instead of from GPU memory [est: 0.05-0.2 ms a
 step]; prompts write 20 KB a token to host memory.
 
+### 3.1 The drafter's keys and values in FP8 (`KV_DRAFT=fp8`)
+
+A separate setting, off by default, with or without `CONTEXT=1M`. vLLM gives a GQA drafter beside this model's sparse
+attention FlashAttention and BF16 keys and values unless the speculative config names a dtype; `KV_DRAFT=fp8` names `fp8`
+there. The cache writes take a per-tensor scale of 1, and FlashAttention 4 on this GPU reads FP8 keys and values with an FP8
+query, which vLLM's attention layer casts the same way.
+
+The answers' distribution cannot change: the drafter only proposes tokens, and the model checks them with the drafter's
+own probabilities. How many drafts are taken can (est. 0-4% fewer tokens a step). With the drafter's pages in the GPU
+block a block shrinks from 613,941,248 B to 446,169,088 B; the linear-attention states then take 2 groups (6 of the smaller
+blocks a conversation instead of 3 larger ones), so 16 GiB hold 38 blocks: 1.73 conversations of 262,144 tokens instead
+of 1.42. With `K31_DRAFT_KV_HOST=1` the GPU block is unchanged and the drafter's host region and window reads halve.
+`engine/tests/test_draft_fp8_gpu.py` checks FlashAttention 4 in the drafter's shape with FP8 against BF16 keys and values on
+a GB300.
+
 ## 4. Speed at long context [est]
 
 What grows with the context at decode is the index branch: it scores every earlier key in each of the 24 sparse layers
