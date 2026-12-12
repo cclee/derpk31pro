@@ -109,7 +109,12 @@ run auto repo default CONTEXT=1M
   && pass "profile default, CONTEXT=1M with the automatic KV store: KV 19 GiB, the drafter's 23 GiB first (420g -> 443g), then the store's 44 GiB (443g -> 487g; at run time it keeps 20 GiB of the host available, kvtier.py)" \
   || fail "auto (rc $RC): $(echo "$OUT" | grep -iE 'drafter|store' | tail -2 | tr '\n' ' ')"
 config repo
-for bad in "CONTEXT=2M" "CONTEXT=512K" "KV_FORMAT=fp4" "KV_FORMAT=bf16" "KV_FORMAT=fp8i4" "KV_FORMAT=int3"; do
+run i4 repo fast CONTEXT=1M KV_FORMAT=fp8i4
+{ [ "$RC" = 0 ] && has '--attention-config {"indexer_kv_dtype":"mxfp4"}' && has "--max-model-len 1048576" \
+  && has "--kv-cache-memory-bytes 18253611008" && said "raised from the profile's 16 GiB to 17 GiB"; } \
+  && pass "profile fast, CONTEXT=1M KV_FORMAT=fp8i4: vLLM's MXFP4 index keys, MAXLEN 1M, KV 16 -> 17 GiB (253,231,104-B blocks)" \
+  || fail "i4 (rc $RC): $(echo "$OUT" | grep -iE 'CONTEXT|format' | tail -2 | tr '\n' ' ')"
+for bad in "CONTEXT=2M" "CONTEXT=512K" "KV_FORMAT=fp4" "KV_FORMAT=bf16" "KV_FORMAT=int3"; do
   run bad repo fast $bad
   { [ "$RC" != 0 ] && [ -z "$RUN" ]; } && pass "$bad: refused before anything starts ($(echo "$OUT" | tail -1 | cut -c1-90))" \
     || fail "$bad (rc $RC)"

@@ -75,10 +75,14 @@ case "${CONTEXT:-}" in
     export K31_DRAFT_KV_HOST=${K31_DRAFT_KV_HOST:-1} ;;
   *) echo "CONTEXT=$CONTEXT: 256K (the default) or 1M"; exit 1 ;;
 esac
+# fp8i4: the index keys in MXFP4 (68 B a token and layer: vLLM's indexer_kv_dtype mxfp4; the engine's own prologue
+# writes them, k31_engine/dsa_fused.py), the latent as fp8.
 KV_FORMAT=${KV_FORMAT:-fp8}
+ATTN_ARGS=()
 case "$KV_FORMAT" in
   fp8) ;;
-  fp8i4|fp4|bf16) echo "KV_FORMAT=$KV_FORMAT is not built yet (docs/long-context.md); fp8 is"; exit 1 ;;
+  fp8i4) ATTN_ARGS=(--attention-config '{"indexer_kv_dtype":"mxfp4"}') ;;
+  fp4|bf16) echo "KV_FORMAT=$KV_FORMAT is not built yet (docs/long-context.md); fp8 and fp8i4 are"; exit 1 ;;
   *) echo "KV_FORMAT=$KV_FORMAT: fp8 (the default), fp8i4, fp4 or bf16"; exit 1 ;;
 esac
 # kv_layout BYTES: the KV cache's layout in BYTES of GPU memory, as vLLM plans it (k31_engine/draftkv.py's docstring):
@@ -482,7 +486,7 @@ json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json
     --gpu-memory-utilization ${GPU_UTIL:-0.92} ${KV_BYTES:+--kv-cache-memory-bytes $KV_BYTES} \
     --max-model-len $MAXLEN --max-num-seqs ${MAX_SEQS:-4} --max-num-batched-tokens ${MAX_BATCHED:-2048} \
     --disable-flashinfer-autotune ${EAGER:+--enforce-eager} "${SPEC_ARGS[@]}" "${RECOVER_ARGS[@]}" ${PREFIX_UNIT:+--prefix-match-unit $PREFIX_UNIT} \
-    "${KV_ARGS[@]}" \
+    "${KV_ARGS[@]}" "${ATTN_ARGS[@]}" \
     "${HARNESS_ARGS[@]}" "${GEN_ARGS[@]}" \
     --tool-call-parser kimi_k3 --reasoning-parser kimi_k3 --enable-auto-tool-choice \
     --host ${HOST:-127.0.0.1} --port $PORT ${SERVE_EXTRA:+"$SERVE_EXTRA_FLAG"} ${SERVE_EXTRA:+"$SERVE_EXTRA"} >/dev/null || return 1

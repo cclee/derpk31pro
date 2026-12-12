@@ -14,8 +14,13 @@ Tags: [code] read in the source; [log] an engine's own start-up line; [calc] ari
 conversation (the profiles' 16 GiB of KV memory become 19, 21 with images: that much less stays free while serving),
 23 GiB of host memory, pinned, and a little decode speed at every length (section 4).
 
-`KV_FORMAT` names how the sparse attention's keys are kept: `fp8`, the default, as before (the other formats of the
-two-station version are not built here yet).
+`KV_FORMAT` names how the sparse attention's keys are kept: `fp8`, the default, as before; `fp8i4` keeps the index keys
+in 4-bit MXFP4 (68 B a token and layer instead of 132: vLLM's `indexer_kv_dtype mxfp4`), the latent as `fp8`. With it a
+GPU block holds 253,231,104 B and a 1M conversation needs 17 GiB of KV memory instead of 19. The engine's prologue
+writes the MXFP4 key with vLLM's own code and vLLM makes the MXFP4 query; the selection of the 2,048 keys a token reads
+can move a little where keys score nearly alike (texts of up to 2,048 tokens keep every key, so short answers do not
+change), and the scores run at FP4's rate. `engine/tests/test_dsa_fp4_gpu.py` checks the written bytes against vLLM's
+writers on a GB300.
 
 ## 2. Where the keys and values go
 
