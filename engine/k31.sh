@@ -82,8 +82,8 @@ ATTN_ARGS=()
 case "$KV_FORMAT" in
   fp8) ;;
   fp8i4) ATTN_ARGS=(--attention-config '{"indexer_kv_dtype":"mxfp4"}') ;;
-  fp4|bf16) echo "KV_FORMAT=$KV_FORMAT is not built yet (docs/long-context.md); fp8 and fp8i4 are"; exit 1 ;;
-  *) echo "KV_FORMAT=$KV_FORMAT: fp8 (the default), fp8i4, fp4 or bf16"; exit 1 ;;
+  fp4|bf16) echo "KV_FORMAT=$KV_FORMAT is not offered; fp8 (the default) and fp8i4 are"; exit 1 ;;
+  *) echo "KV_FORMAT=$KV_FORMAT: fp8 (the default) or fp8i4"; exit 1 ;;
 esac
 # KV_DRAFT (docs/long-context.md, "The drafter's keys and values"): the DSpark drafter's keys and values. bf16 (the
 # default, as before: vLLM's choice for a GQA drafter beside this model's sparse attention); fp8: in FP8 (per-tensor
