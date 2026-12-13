@@ -82,3 +82,32 @@ reproduced (20 GiB: 34 blocks, "469,099 tokens, 1.79x" at 262,144), then the pat
 `engine/tests/test_k31sh_context.sh`: `k31.sh`'s commands with `CONTEXT` and `KV_FORMAT` (unset: byte for byte as before).
 A measuring run (one station) checks needles at 10, 50 and 90% of prompts of 256K, 512K and 1M tokens, the decode speed
 at those lengths, the GPU memory while the 1M prompt is read, and rot32 and the long prompts' closeness against 1.9's.
+
+## 6. Measured (12-12)
+
+Measured on 12-12 with this code (b8126fe) on one DGX Station whose record store sat on its RAID1 root drive, profile
+`default`, one start for each column [meas]; a needle test through the server (codes at 10, 50 and 90% of each prompt,
+then an answer of 1,024 tokens), lil-bench's decode cells at short context, and the KLD harness run as derpk31duo runs
+it. Steps a second are the engine's; tokens a second follow from them and how many of the drafter's guesses a step
+takes, which depends on the text (2.54 a step for the short conversations; 2.47-2.63 for the needle tests' answers).
+
+| | `CONTEXT` unset | `CONTEXT=1M` | `CONTEXT=1M KV_FORMAT=fp8i4` | `KV_DRAFT=fp8` |
+|---|---|---|---|---|
+| start | 802 s | 802 s | 842 s | 842 s |
+| vLLM's KV cache | 372,520 tokens (1.42x at 262,144) | 1,093,514 (1.04x at 1,048,576) | 1,078,535 (1.03x) | 452,794 (1.73x at 262,144) |
+| GPU memory used when ready | 243,809 MiB | 248,271 MiB | 245,267 MiB | 244,171 MiB |
+| host memory | KV store 43.5 GiB | the drafter's 22.8 GiB (pinned in 0.9 s), KV store 32.4 GiB | 22.5 GiB, KV store 28.6 GiB | KV store 43.6 GiB |
+| steps a second, 1 / 2 / 4 conversations | 30.3 / 40.9 / 49.9 (two runs) | 30.1 / 41.0 / 49.4 | 31.1 / 42.2 / 48.6 | 30.5 / 41.9 / 50.0 |
+| codes found at 10/50/90% | 256K: 3 of 3 | 256K, 512K, 1M: 3 of 3 each | 256K, 1M: 3 of 3 each | 256K: 3 of 3 |
+| first token: 256K / 512K / 1M | 61.0 s | 61.0 / 138.4 / 365.5 s | 60.4 / - / 334.7 s | 61.1 s |
+| decode steps a second: 256K / 512K / 1M | 28.1 | 27.8 / 28.7 / 27.7 | 28.4 / - / 25.8 | 27.9 |
+| least free GPU memory while the 1M prompt was read | | 2,345 MiB | | |
+
+KLD: with `CONTEXT=1M` 0.0411 on fixed text (top-1 94.46%) and 0.0468 on the long prompts (0.0347 on the decoded rows,
+0.0616 on the generated rows inside the prompts); with `KV_FORMAT=fp8i4` as well 0.0427 and 0.0472 (0.0356 / 0.0614).
+1.9 in the same harness: 0.0418 and 0.0465.
+
+Against section 4's estimates: the decode at 1M ran at 92% of a short conversation's steps a second (estimated 82-95%),
+and the 1M prompt read at 2,832 tokens a second, 6.1 minutes (estimated 3,000-3,600 a second, 5-6 minutes). With
+`fp8i4` the 1M prompt read 9% faster (334.7 s) and the decode at 1M was 7% slower (25.8 steps a second against 27.7),
+one run each.

@@ -5,20 +5,21 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 111 for four at once, reading prompts at 3,200 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for over 100 tokens per second.
 
-**New in 1.9:** images, and a fix for wrong weights.
+**New in 1.10:** conversations of up to a million tokens, off by default.
 
-- **Images** (off by default): with `VISION=1` the engine loads Kimi K3.1 Pro's vision tower, and requests can carry
-  images ([Images](#images-off-by-default)). They stay off by default because on one station they take memory from
-  conversations: the longest one goes from 262,144 tokens to 229,376.
-- **A fix for wrong weights** ([issue #2](https://github.com/chronarion/derpk31pro/issues/2)): one tick of the
-  engine's bookkeeping could give an expert two places in GPU memory, and the GPU kept either one; when it kept the
-  older one, the expert was computed from another expert's weights until it next moved. Each expert now gets one place
-  per tick. Measured in one session on one station, with and without the fix, it made no measurable difference to
-  KLD: on fixed text 0.0418 with it and 0.0408 without (paired over the 32 sequences, 1.024 times, 95% interval 0.967
-  to 1.096), on the long prompts 0.0465 and 0.0481. Every earlier version has the fault, and the closeness numbers
-  below that predate 1.9 include it.
+- **`CONTEXT=1M`** raises the longest conversation from 262,144 tokens to 1,048,576, the model's own limit ([Long
+  conversations](#long-conversations-up-to-1m-tokens-off-by-default)). The keys and values of the small model that
+  guesses words ahead then stay in pinned host memory, and GPU memory keeps room for one conversation of a million
+  tokens. Measured on one station (12-12): codes hidden at 10%, 50% and 90% of prompts of 256K, 512K and 1M tokens
+  were all found; a 1M prompt took 366 s to its first token, and answers there came at 92% of a short conversation's
+  speed; the closeness did not change (0.0411 on fixed text, 0.0468 on the long prompts, against 1.9's 0.0418 and
+  0.0465).
+- Two smaller options give GPU memory back. `KV_FORMAT=fp8i4` keeps the keys that choose what the attention reads in 4
+  bits: a 1M conversation then needs 17 GiB of GPU memory instead of 19. `KV_DRAFT=fp8` keeps the keys and values of
+  the small model that guesses words ahead in 8 bits: room for 1.73 conversations of 262,144 tokens instead of 1.42,
+  at the same speed. Keeping the attention's own keys and values in 4 bits is not offered.
 
-Upgrading from 1.8: pull; nothing to download or build.
+Upgrading from 1.9: pull; nothing to download or build.
 
 Notes on earlier versions are in the [release notes](https://github.com/chronarion/derpk31pro/releases).
 
@@ -67,6 +68,10 @@ with the settings `fast` had before).
 | `fast-nortx` | 0.118 / 0.121 (science questions only) | 2.39 (science questions only) | not measured | not measured | 0.1006 / 0.0756 |
 | the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 |
 
+- **What 1.10 measured** (12-12, `default`, on the same station as 1.9's measurement): the long-conversation options, in
+  [Long conversations](#long-conversations-up-to-1m-tokens-off-by-default). With `CONTEXT` unset the engine starts with the same
+  commands as in 1.9 (`engine/tests/test_k31sh_context.sh` checks that) and served as the base: one conversation at
+  30.3 steps a second, 77 tokens a second.
 - **What 1.9 measured** (12-12, `default`, on a DGX Station whose record store sat on its RAID1 root drive, two
   Micron 4600: the engine read 9.8 to 10.3 GB/s from it while decoding, as from the SN8100 the other numbers used):
   KLD on fixed text 0.0418 (32 sequences, generated rows; top-1 agreement 94.43%), and over the last 4,097 tokens of
@@ -484,6 +489,52 @@ memory still free at the peak.
 | `VISION_GB` | `2` | GiB of GPU memory taken from `KV_BYTES` for the vision tower and its encoder (measured: 1.30 GiB; 2 GiB are 32,768 tokens). `MAXLEN` shrinks to what the rest holds (16 GiB hold 262,144 tokens) |
 | `VISION_IMAGES` | `8` | images a request at most |
 | `VISION_PATCHES` | the model's own, 65,536 | at most this many 14-pixel squares an image (four make one token: up to 16,384 tokens an image); larger images are scaled down |
+
+</details>
+
+### Long conversations (up to 1M tokens, off by default)
+
+Kimi K3.1 Pro reads up to 1,048,576 tokens; the profiles serve conversations of up to 262,144. `CONTEXT=1M` (in
+`config.env` or the environment: `CONTEXT=1M engine/k31.sh up`) raises that to the model's own limit. The engine then
+keeps the drafter's keys and values (those of the small model that guesses words ahead) in host memory, pinned, where
+the GPU reads and writes them in place: they are more than half of every block of keys and values, and without them
+19 GiB of GPU memory hold one conversation of a million tokens (21 GiB with images). The engine takes that from the
+GPU memory that otherwise stays free, and 23 GiB of host memory. Nothing else changes: the model computes
+the same values, and the drafter reads its own back unchanged. [docs/long-context.md](docs/long-context.md) has the
+arithmetic.
+
+| with `CONTEXT=1M`, one conversation | 256K tokens | 512K tokens | 1M tokens |
+|---|---|---|---|
+| codes hidden at 10%, 50% and 90% of the prompt, found | 3 of 3 | 3 of 3 | 3 of 3 |
+| reading the prompt, tokens per second (time to the first token) | 4,000 (61 s) | 3,730 (138 s) | 2,832 (366 s) |
+| answering, against a short conversation | 92% | 95% | 92% |
+
+On ordinary text that is about 71 / 73 / 70 tokens per second (77 short), at the 2.54 tokens a step of short
+conversations. The distance from the official model does not change with it: KLD 0.0411 on fixed text and 0.0468 on
+the long prompts, against 1.9's 0.0418 and 0.0465. GPU memory: 7.4 GiB stay free at rest (11.8 without), and at least
+2.3 GiB while a prompt of a million tokens is read. The KV store in host memory is sized after the drafter's 23 GiB
+(32 GiB instead of 43 on this station), and a start takes as long as without it.
+
+`KV_FORMAT=fp8i4` keeps the index keys in 4 bits: a 1M conversation then needs 17 GiB of GPU memory instead of 19,
+KLD 0.0427 and 0.0472, the 1M prompt read in 335 s instead of 366, and answers at a million tokens came at 25.8 steps
+a second against 27.7, about 7% slower (one run each). `KV_DRAFT=fp8` works without `CONTEXT=1M`: room for 1.73
+conversations of 262,144 tokens instead of 1.42, at the same speed. Keeping the attention's own keys and values in 4
+bits is not offered.
+
+Measured on 12-12 with 1.10's code (b8126fe; the later commits change only messages and documents) on one DGX Station
+whose record store sat on its RAID1 root drive: a needle test through the server (codes at 10%, 50% and 90% of each
+prompt, then an answer of 1,024 tokens; the answering row compares steps a second with a short conversation's 30.1 in
+the same start), lil-bench at short context, and the KLD with the harness run as derpk31duo runs it.
+
+<details>
+<summary>Settings</summary>
+
+| Setting | Default | What it does |
+|---|---|---|
+| `CONTEXT` | unset: 262,144 tokens | `1M`: conversations of up to 1,048,576 tokens; sets `MAXLEN` and `K31_DRAFT_KV_HOST=1` and raises `KV_BYTES` to what one such conversation needs (19 GiB, 21 with images) |
+| `K31_DRAFT_KV_HOST` | `0` (`1` with `CONTEXT=1M`) | the keys and values of the small model that guesses words ahead in pinned host memory, read in place by the GPU |
+| `KV_FORMAT` | `fp8` | `fp8i4`: the index keys (the keys that choose what the attention reads) in 4-bit MXFP4, 68 B a token and layer instead of 132 |
+| `KV_DRAFT` | `bf16` | `fp8`: the keys and values of the small model that guesses words ahead in 8 bits, half their room; the answers' distribution cannot change, how many guesses are taken can. Measured at the same speed (12-12: 30.5 / 41.9 / 50.0 steps a second at 1 / 2 / 4 conversations, against 30.3 / 40.9 / 49.9 without it) |
 
 </details>
 
