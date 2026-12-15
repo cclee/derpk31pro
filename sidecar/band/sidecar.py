@@ -49,8 +49,13 @@ RING = int(os.environ.get("K31_BAND_RING", "0") or 0)
 
 
 # Record reads go through the engine's storeio.Reader (O_DIRECT by default, K31_ODIRECT=0 for buffered reads; it falls
-# back to buffered reads when the file system refuses O_DIRECT): the engine folder is mounted at /engine
-_TLS = threading.local()
+# back to buffered reads when the file system refuses O_DIRECT): the engine folder is mounted at /engine. One Reader
+# serves every thread of this process (shared_reader): one fd per (file, O_DIRECT) pair. Before 1.10.1 each thread had
+# its own, one fd per file and thread, never closed: with BAND_READAHEAD=8 and 92 L<n>.hi2 files that is up to 9 x 92
+# fds beside the process's own, close to the container's default soft limit of 1,024; past it every entry fails with
+# "Too many open files".
+_READER = []
+_READER_LOCK = threading.Lock()
 _STOREIO = []
 
 
@@ -65,12 +70,58 @@ def _storeio():
     return _STOREIO[0]
 
 
+def shared_reader():
+    """The process's one storeio.Reader (not timed): os.preadv takes its own offset, so the threads share its fds; only
+    opening one is locked (two threads seeing no fd for a file open it once)."""
+    if not _READER:
+        with _READER_LOCK:
+            if not _READER:
+                base = _storeio().Reader
+
+                class SharedReader(base):
+                    def __init__(self):
+                        super().__init__(timed=False)
+                        self.open_lock = threading.Lock()
+
+                    def open(self, path: str, direct: bool) -> int:
+                        fd = self.fds.get((path, direct))
+                        if fd is None:
+                            with self.open_lock:
+                                fd = self.fds.get((path, direct))
+                                if fd is None:
+                                    fd = base.open(self, path, direct)
+                        return fd
+                _READER.append(SharedReader())
+    return _READER[0]
+
+
 def read_records(path: str, experts, out: np.ndarray) -> None:
-    rd = getattr(_TLS, "reader", None)
-    if rd is None:
-        rd = _TLS.reader = _storeio().Reader(timed=False)
+    rd = shared_reader()
     for j, e in enumerate(experts):
         rd.read(path, out[j], int(e) * HI2_REC)
+
+
+def open_fds() -> int:
+    """This process's open file descriptors (-1 if /proc says nothing)."""
+    try:
+        return len(os.listdir("/proc/self/fd"))
+    except OSError:
+        return -1
+
+
+def raise_nofile(want: int = 65536) -> tuple:
+    """The soft limit on open files raised to `want` (at most the hard limit), as vLLM does for the engine: docker's
+    default soft limit is 1,024. A margin only: the shared reader keeps about one fd per store file. Returns (soft
+    before, soft now)."""
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    cap = want if hard == resource.RLIM_INFINITY else min(want, hard)
+    if soft != resource.RLIM_INFINITY and soft < cap:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (cap, hard))
+        except (ValueError, OSError):
+            pass
+    return soft, resource.getrlimit(resource.RLIMIT_NOFILE)[0]
 
 
 def main() -> int:
@@ -90,6 +141,8 @@ def main() -> int:
     ap.add_argument("--status-s", type=float, default=300.0)
     ap.add_argument("--engine", default="/engine", help="the engine tree (k31_engine.band: the command ring)")
     a = ap.parse_args()
+    nofile = raise_nofile()
+    log(f"open files: soft limit {nofile[1]} (was {nofile[0]}), {open_fds()} open")
     sys.path.insert(0, a.engine)
     from k31_engine.band import BandCmd
     for f in (a.seg + ".ready", a.seg + ".map.npy", a.seg + ".cmd", a.seg + ".rec", a.seg + ".bulk"):
@@ -202,7 +255,7 @@ def main() -> int:
         return fits
     info = dict(seg=a.seg, n=n, band_map=a.band_map, hbm=a.hbm, rank=a.rank, layers=[layers[0], layers[-1]], records=int((m >= 0).sum()),
                 grid=svc.grid, regs=svc.regs, per_sm=svc.per_sm, sms=svc.sms, pid=os.getpid(),
-                loaded_s=round(time.time() - t0, 1))
+                fds=open_fds(), nofile=nofile[1], loaded_s=round(time.time() - t0, 1))
     with open(a.seg + ".ready.tmp", "w") as f:
         json.dump(info, f)
     os.replace(a.seg + ".ready.tmp", a.seg + ".ready")
@@ -309,6 +362,7 @@ def main() -> int:
                 log(f"state {mb.state()}; entries {entries} (ok {cmd.get(72)}, unfit {cmd.get(80)}, errors "
                     f"{cmd.get(88)}, {cmd.get(96) / max(entries, 1):.0f} us each"
                     + (f"; {n_ring} from the record ring)" if ring is not None else ")")
+                    + f"; {open_fds()} fds open"
                     + (f"; {bulk.stats()}" if bulk is not None else ""))
     finally:
         for f in (a.seg + ".ready", a.seg + ".cmd", a.seg + ".rec", a.seg + ".bulk"):

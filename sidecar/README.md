@@ -22,6 +22,7 @@ profile sets `K31_BAND_N`).
 
 `tests/test_band.py` (the band kernel against the torch reference), `tests/test_native.py` (records and arithmetic
 against Moonshot's MXFP4 experts), `tests/test_service.py` (the service kernel, driven from a CPU thread),
-`tests/test_roundtrip.py` (the GB300 side against the service kernel). The engine's end-to-end band test is
-`engine/tests/test_band_e2e.py`.
+`tests/test_roundtrip.py` (the GB300 side against the service kernel), `tests/test_fd_flat_cpu.py` (CPU only: the
+entries' record reads keep one open file per store file, however many reader threads read them). The engine's
+end-to-end band test is `engine/tests/test_band_e2e.py`.
 </details>
