@@ -63,7 +63,7 @@ def install(log) -> None:
             N, K = w.shape
             if K % 128:
                 return orig_pw(self, layer)
-            q, sft = mxfp4dg.prepare(w)
+            q, sft = mxfp4dg.prepare(w, prefix)      # (K31_INPROJ_DIR: the KDA input projections from a folder)
             layer._k31_dg4 = (q, sft, N)
             layer.input_scale = None
             replace_parameter(layer, "weight", torch.empty((0, K), dtype=torch.bfloat16, device=w.device))
