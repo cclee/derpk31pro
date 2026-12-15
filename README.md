@@ -5,6 +5,16 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 111 for four at once, reading prompts at 3,200 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for over 100 tokens per second.
 
+**New in 1.11:** answers closer to the official model, at the same speed.
+
+- The first projection of each of the model's 69 linear-attention layers now comes from a folder made ahead of time,
+  rounded to 4 bits with each layer's own input statistics instead of to the nearest value at start-up
+  ([The input projections](docs/inproj-file.md)). KLD on fixed text 0.0393 against 0.0409 and 0.0406 for two starts
+  without it the same day; over the long prompts' last 4,097 tokens 0.0456 against 0.0494 and 0.0473. Speed and memory
+  do not change: the same 4-bit tensor on the same GPU program.
+- The folder, `inproj/` (13 GB), is part of the model data's download. Without it the engine starts as 1.10.1 did and
+  says how to fetch it; `K31_INPROJ_DIR=0` turns it off.
+
 **New in 1.10.1:** three fixes; nothing else changes.
 
 - Requests with reasoning effort "medium", the default of agent tools such as pi and Hermes Agent, failed with a
@@ -75,12 +85,20 @@ with the settings `fast` had before).
 
 | how close (lower is closer) | writing its own answers: distance from the official model, 1 / 4 conversations at once | near-impossible tokens per 1,000 (4 at once) | confident mistakes per 1,000 (4 at once) | long answers stuck in a loop (4 at once) | KLD on fixed text, 32 / 512 samples (1 at a time) |
 |---|---|---|---|---|---|
-| `default` | 0.082 / 0.094 | 1.24 | 0.66 | 0 of 72 | 0.0418 (1.9, 12-12; 1.8 as released: 0.0452) / not measured yet, expected below `fast`'s 0.0619 |
+| `default` | 0.082 / 0.094 | 1.24 | 0.66 | 0 of 72 | 0.0393 (1.11, 12-15; without its input projections the same day: 0.0409, 0.0406; 1.9: 0.0418; 1.8 as released: 0.0452) / not measured yet, expected below `fast`'s 0.0619 |
 | `nortx` | 0.109 / 0.122 | 2.06 | 0.99 | 0 of 72 | 0.0598 (1.0: 0.0616) / not measured yet, expected below `fast-nortx`'s 0.0756 |
 | `fast` | 0.101 / 0.105 (science questions only) | 1.90 (science questions only) | not measured | not measured | 0.0896 / 0.0619 |
 | `fast-nortx` | 0.118 / 0.121 (science questions only) | 2.39 (science questions only) | not measured | not measured | 0.1006 / 0.0756 |
 | the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 |
 
+- **What 1.11 measured** (12-15, `default`, on the same station as 1.9's measurement, the KLD harness as there): two
+  starts with the input projections rounded at start-up, as in 1.10.1, and one start with 1.11's folder between them.
+  KLD on fixed text 0.0409 and 0.0406 without it, 0.0393 with it (0.0014 lower, 3.6%; the two starts without it
+  differed by 0.0003); over the last 4,097 tokens of the six long prompts 0.0494 and 0.0473 against 0.0456 (0.0028
+  lower; 0.0035 on the rows inside the prompts, 0.0021 on the decoded rows). Engine steps a second at 1 / 2 / 4
+  conversations: 30.87 / 41.07 / 47.94 with it, 30.65 / 40.29 / 49.38 and 30.55 / 40.77 / 51.46 without, one
+  60-second run each: within the starts' own spread. The engine read and checked the 13 GB folder while the model
+  loaded; the load waited 0.3 s for it.
 - **What 1.10 measured** (12-12, `default`, on the same station as 1.9's measurement): the long-conversation options, in
   [Long conversations](#long-conversations-up-to-1m-tokens-off-by-default). With `CONTEXT` unset the engine starts with the same
   commands as in 1.9 (`engine/tests/test_k31sh_context.sh` checks that) and served as the base: one conversation at
@@ -149,8 +167,8 @@ with the settings `fast` had before).
 
 - A DGX Station GB300 (GB300 + Grace, 512 GB of CPU memory). The RTX PRO 6000 Blackwell is optional: the `nortx`
   profile runs on the GB300 alone, slower and less close to the official model (below).
-- One fast 4 TB NVMe drive for the model data (1.58 TB: a stripped copy of the model and the record store, which holds
-  every expert in two 2-bit halves). Its read speed is part of the engine's speed: while decoding, the engine reads 9.4 to 10.2 GB/s from it
+- One fast 4 TB NVMe drive for the model data (1.59 TB: a stripped copy of the model, the record store, which holds
+  every expert in two 2-bit halves, and since 1.11 the input projections' 13 GB). Its read speed is part of the engine's speed: while decoding, the engine reads 9.4 to 10.2 GB/s from it
   (about 400 experts a second moving into GPU memory, and nearly as many 2-bit copies refreshed in CPU memory), and we
   have seen it keep the drive fully busy at 13.7 GB/s. Every number here was measured on a **WD_BLACK SN8100 4 TB**
   (PCIe Gen5 x4, 14 GB/s rated read), except 1.9's, whose record store sat on a RAID1 root drive of two Micron 4600
@@ -169,7 +187,7 @@ model on both together, from the same model files.
 ## Getting started
 
 ```bash
-hf download chronarion/Kimi-K3.1-Pro-derpk31pro --local-dir /models/k31-derpk31pro     # the model data, 1.58 TB
+hf download chronarion/Kimi-K3.1-Pro-derpk31pro --local-dir /models/k31-derpk31pro     # the model data, 1.59 TB
 hf download Inferact/Kimi-K3.1-Pro-DSpark --local-dir /models/Inferact/Kimi-K3.1-Pro-DSpark
 hf download chronarion/derpk31pro-means k31-fmeans.safetensors --local-dir /models/k31-means
 cp config.example.env config.env     # its paths are the ones above; change them if your files are elsewhere
@@ -178,14 +196,23 @@ engine/k31.sh up                     # starts the server on 127.0.0.1:8113 (Open
 ```
 
 The model data ([chronarion/Kimi-K3.1-Pro-derpk31pro](https://huggingface.co/chronarion/Kimi-K3.1-Pro-derpk31pro)) is
-what the engine serves from: `stripped/`, every tensor of the model except its routed experts, and `store/`, the
-record store. The record store is a lossless re-encoding of Moonshot's experts: each expert's 4-bit weights are split
-into two 2-bit halves. The first half serves on its own as the 2-bit copy that CPU memory and the RTX hold; for the
-experts it keeps in GPU memory, the engine puts both halves back together into the official weights, bit for bit.
-`sha256sum -c MANIFEST.sha256` in the download's folder checks the files (it reads all 1.58 TB once). At every start
-the engine checks in milliseconds that the record store is complete and in the format the profile needs; if a file is
-missing or cut short it says which, and after a download that stopped part way the same `hf download` fetches only
-what is missing.
+what the engine serves from: `stripped/`, every tensor of the model except its routed experts, `store/`, the record
+store, and `inproj/`, the linear-attention layers' input projections rounded ahead of time (13 GB, 1.11;
+[what it is](docs/inproj-file.md)). The record store is a lossless re-encoding of Moonshot's experts: each expert's
+4-bit weights are split into two 2-bit halves. The first half serves on its own as the 2-bit copy that CPU memory and
+the RTX hold; for the experts it keeps in GPU memory, the engine puts both halves back together into the official
+weights, bit for bit. `sha256sum -c MANIFEST.sha256` in the download's folder checks the files (it reads all 1.59 TB
+once). At every start the engine checks in milliseconds that the record store is complete and in the format the
+profile needs; if a file is missing or cut short it says which, and after a download that stopped part way the same
+`hf download` fetches only what is missing. It checks every file of `inproj/` as it loads them.
+
+**Upgrading from 1.10 or 1.10.1:** pull, and fetch the new folder into the model data's folder (13 GB):
+
+```bash
+hf download chronarion/Kimi-K3.1-Pro-derpk31pro --include "inproj/*" --local-dir /models/k31-derpk31pro
+```
+
+then restart; nothing to build. Without the folder 1.11 runs as 1.10.1 did, and its log says how to fetch it.
 
 **Upgrading from 1.7:** pull; nothing to download or build. If you built the model data yourself, the engine keeps
 reading the experts in GPU memory from the official checkpoint while `NATIVE` is set in `config.env`. To get its
@@ -689,6 +716,7 @@ compared only within one protocol. Most of this history built what are now the `
 | **No hand-offs, weighted credit** | A band expert promoted to GPU memory frees its slot for the best expert in CPU memory, instead of handing it to the expert it replaced; each layer's adaptation speed weighted by its sensitivity. | 0.0973 to 0.0854 (paired -0.0045). |
 | **Band and CPU-memory sizes per layer** | The RTX band and the CPU-memory copies split between layers the same way, and 5,000 more CPU-memory copies. | 0.0854 to 0.0797 (paired -0.0050); predicted 512-sequence headline 0.061. |
 | **262 more experts without the RTX (1.1)** | The memory the allocator frees beyond what 8,192-token chunks need holds 262 more resident experts on `nortx` (9,652), sized so the lowest free memory at a prompt chunk stays near 1.0's 1.5 GiB over a one-hour soak extrapolated to 72 hours. | 0.0616 to 0.0598 on the KLD screen (decode rows, paired -2.8%). |
+| **Input projections made ahead of time (1.11)** | The first projection of each of the 69 linear-attention layers is rounded to 4 bits from each layer's input statistics on held-out text, its rounding errors carried forward so that they cancel in what the layer computes ([inproj-file.md](docs/inproj-file.md)), instead of each weight to the nearest value at start-up. | Fixed text 0.0409 and 0.0406 (two starts without it) to 0.0393, long prompts 0.0494 and 0.0473 to 0.0456; the same speed. In the reference runner it removed 69% of what the plain rounding of these projections costs. |
 | **Staged experts serve every row** | A record staged for a token's strong pick also serves that expert's other picks in the verify block (`K31_STAGE_ALL`), and the band's 8 slots per call go to the experts whose rows are most likely to be accepted (`K31_BAND_PRIOR`). | 0.0752 to 0.0702 at the same speed. |
 
 Two choices raise the KLD we report on purpose: the engine learns which experts matter only from tokens the model
@@ -994,6 +1022,9 @@ Papers behind what ships:
   Models](https://arxiv.org/abs/2408.15237); Liou et al., [ReplaySSM: Cache SSM Inputs, Not
   State](https://arxiv.org/abs/2610.13778), whose name vLLM's option carries; and the model's report, Kimi Team,
   [Kimi K3: Open Frontier Intelligence](https://arxiv.org/abs/2607.24653).
+- Rounding a layer's weights with error feedback from its inputs' statistics (1.11's input projections): Frantar et
+  al., [GPTQ: Accurate Post-Training Quantization for Generative Pre-trained
+  Transformers](https://arxiv.org/abs/2210.17323).
 - Images at their own size and shape (1.9): Kimi Team, [Kimi-VL Technical Report](https://arxiv.org/abs/2504.07491),
   which introduced MoonViT, the encoder Kimi K3.1's vision tower builds on; Dehghani et al., [Patch n' Pack: NaViT, a
   Vision Transformer for any Aspect Ratio and Resolution](https://arxiv.org/abs/2307.06304), whose packing of images at
