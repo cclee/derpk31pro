@@ -170,10 +170,12 @@ class Residency:
         self.n_bswap = self.n_bswap_ok = self.n_bswap_skip = 0
         self.band_coming = np.zeros((n, 896), dtype=bool)   # score-fed entries posted or waiting, not yet acked
         self.band_ok = np.array([getattr(st, "band_ok", True) for st in self.st], dtype=bool)   # K31_POLICY band off
-        self.band_free = [[] for _ in range(n)]          # K31_HAND_FEED: band slots freed by promotions, per layer
+        self.band_free = [[] for _ in range(n)]          # band slots freed by promotions (K31_HAND_FEED) or by entries
+                                                         # not entered (_band_ack), per layer
         self.rec_ring, self.ring_free, self.ring_copy = None, [], []   # K31_BAND_RING (bound with the command ring)
         self.n_ring = self.n_ring_drive = self.n_ring_err = 0
         self.n_handfree = self.n_handfeed = self.n_handfeed_ok = 0
+        self.n_band_back = self.n_band_unfit = self.n_band_err = 0   # entries not entered (_band_ack): slots back
         self.cw = np.ones(n)
         if CREDIT_WEIGHTS:
             import json
@@ -482,33 +484,7 @@ class Residency:
             self._band_post_ready()
         if self.band_cmd is not None and self.band_pending:          # band entries the sidecar has acknowledged
             for seq, status in self.band_cmd.poll():
-                j, v, s_b, victim, r = self.band_pending.pop(seq)
-                if r >= 0:
-                    self.ring_free.append(r)
-                self.band_coming[j, v] = False
-                if status == 1:
-                    self.band_slot[j, v] = s_b
-                    self.banded[j, v] = True
-                    band_upd.append((j, v, s_b))
-                    self.n_bswap_ok += 1
-                    if victim == -2:                     # hand-feed: the entrant's bank record is free for refills
-                        self.n_handfeed_ok += 1
-                        b = int(self.bank_slot[j, v])
-                        if b >= 0 and not self.bank_busy[j, b] and self.bank_ref[j, b] == 0:
-                            self.bank_slot[j, v] = -1
-                            self.bank_owner[j, b] = -1
-                            bupd.append((j, v, -1))
-                    if victim >= 0:
-                        self.n_feed_ok += 1
-                        b = int(self.bank_slot[j, v])        # the entrant's bank record is redundant now: the victim's
-                        if b >= 0 and not self.bank_busy[j, b] and self.bank_ref[j, b] == 0 and \
-                                not self.resident[j, victim] and not self.banded[j, victim] and \
-                                self.bank_slot[j, victim] < 0 and not self.bank_coming[j, victim]:
-                            self.feed_bjobs.append((j, victim, b))
-                elif victim >= 0:
-                    self.n_feed_fail += 1
-                elif victim == -2:                       # the entry failed: its band slot is free again
-                    self.band_free[j].append(s_b)
+                self._band_ack(*self.band_pending.pop(seq), status, bupd, band_upd)
         wb_issue = []                                                # write-backs to start after bupd is applied
         for key in [k for k, (_, f) in self.bank_flight.items() if f.done()]:  # 0. landed bank refills
             e, fut = self.bank_flight.pop(key)
@@ -555,10 +531,12 @@ class Residency:
                 self.banded[j, e] = False
                 band_upd.append((j, e, -1))
                 self.n_handfree += 1
-            elif self.band_cmd is not None and v_out >= 0 and self.band_slot[j, e] >= 0 and not self.banded[j, v_out]:
+            elif self.band_cmd is not None and v_out >= 0 and self.band_slot[j, e] >= 0 and not self.banded[j, v_out] and \
+                    not self.band_coming[j, v_out]:              # (one entry an expert at a time: see _band_ack)
                 if self._band_busy() < BAND_SWAP_FLIGHT:
                     s_b = int(self.band_slot[j, e])              # the promoted expert's band slot -> the evicted one,
                     self.band_wait.append([None, j, int(v_out), s_b])   # entered once no queued step can read it
+                    self.band_coming[j, v_out] = True            # (a feed must not pick it meanwhile)
                     self.band_slot[j, e] = -1
                     self.banded[j, e] = False
                     band_upd.append((j, e, -1))
@@ -921,6 +899,48 @@ class Residency:
         elif self.rec_ring is not None:
             self.n_ring_drive += 1
 
+    def _band_ack(self, j: int, v: int, s_b: int, victim: int, r: int, status: int, bupd: list, band_upd: list) -> None:
+        """The sidecar's acknowledgement of a band entry: expert v of layer j into slot s_b, posted against `victim` (a
+        member it replaces: a feed), -1 (a promoted member's slot: a band swap) or -2 (a free slot: a hand-feed); r: its
+        record ring row or -1. Status 1: v joins the band map. 2 (its record does not fit the band's scale code) or 3 (the
+        entry failed, a read error say): v stays out of the map, as the slot does (its victim left the map before the
+        post, and the sidecar may have written part of it), and the slot goes to the layer's free list, which the next
+        feed fills first (K31_HAND_FEED's pass, which runs for these slots without it too). Before 1.10.1 a feed's or a
+        swap's slot was lost here for good, and with every such entry the band held one expert fewer. An expert has at
+        most one entry out at a time (band_coming: set by the feeds and by the band swaps): a second one would take a
+        second slot, one of which would be lost at the acknowledgements."""
+        if r >= 0:
+            self.ring_free.append(r)
+        self.band_coming[j, v] = False
+        if status == 1:
+            self.band_slot[j, v] = s_b
+            self.banded[j, v] = True
+            band_upd.append((j, v, s_b))
+            self.n_bswap_ok += 1
+            if victim == -2:                             # hand-feed: the entrant's bank record is free for refills
+                self.n_handfeed_ok += 1
+                b = int(self.bank_slot[j, v])
+                if b >= 0 and not self.bank_busy[j, b] and self.bank_ref[j, b] == 0:
+                    self.bank_slot[j, v] = -1
+                    self.bank_owner[j, b] = -1
+                    bupd.append((j, v, -1))
+            if victim >= 0:
+                self.n_feed_ok += 1
+                b = int(self.bank_slot[j, v])            # the entrant's bank record is redundant now: the victim's
+                if b >= 0 and not self.bank_busy[j, b] and self.bank_ref[j, b] == 0 and \
+                        not self.resident[j, victim] and not self.banded[j, victim] and \
+                        self.bank_slot[j, victim] < 0 and not self.bank_coming[j, victim]:
+                    self.feed_bjobs.append((j, victim, b))
+            return
+        self.band_free[j].append(s_b)
+        self.n_band_back += 1
+        if status == 2:
+            self.n_band_unfit += 1
+        else:
+            self.n_band_err += 1
+        if victim >= 0:
+            self.n_feed_fail += 1
+
     def _ring_copy(self, j: int, b: int, r: int) -> None:
         np.copyto(self.rec_ring[r], self.st[j].bank_cpu[b].numpy())
 
@@ -929,7 +949,8 @@ class Residency:
         row, no band slot and no entry in flight, against the weakest-scored band member, if it scores BAND_FEED_MARGIN
         times more. The victim is unmapped now; the entry waits in band_wait for this tick's map-write event."""
         room = BAND_SWAP_FLIGHT - self._band_busy()
-        if HAND_FEED and room > 0:                  # free slots first: the layer's best bank candidate, no victim
+        if room > 0 and (HAND_FEED or any(self.band_free)):   # free slots first: the layer's best bank candidate, no
+            # victim (without K31_HAND_FEED the free slots are those of entries not entered: _band_ack)
             fl = np.array([j for j in range(len(self.band_free)) if self.band_free[j] and self.band_ok[j]], dtype=np.int64)
             if fl.size:
                 S = scores[fl]
@@ -1084,6 +1105,9 @@ class Residency:
             if HAND_FEED:
                 msg += (f"; hand-feed {self.n_handfree} band slots freed by promotions, {self.n_handfeed} posted, "
                         f"{self.n_handfeed_ok} entered, {sum(len(f) for f in self.band_free)} free")
+            if self.n_band_back:
+                msg += (f"; band entries not entered: {self.n_band_back} ({self.n_band_unfit} unfit, {self.n_band_err} "
+                        f"failed), their slots back on the free list ({sum(len(f) for f in self.band_free)} free now)")
             if self.rec_ring is not None:
                 msg += (f"; record ring: {self.n_ring} entries from the bank, {self.n_ring_drive} from the drive, "
                         f"{len(self.ring_copy)} copying" + (f", {self.n_ring_err} copy errors" if self.n_ring_err else ""))

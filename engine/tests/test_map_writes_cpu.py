@@ -1,4 +1,4 @@
-"""CPU check of the residency's map writes (residency._write): thousands of ticks of the engine's own Residency._tick on
+"""CPU check of the residency's map writes (residency._write): thousands of ticks of the engine's own Residency.tick on
 a simulated layer set (rows, RTX band, Grace bank, read and write-back buffers, the sidecar's record ring, each knowing
 whose weights it holds), with reads and band entries that are late or fail and scores that drift like a conversation's.
 A tick can give one expert two values (a refill lands and its record is replaced; a band entry is acknowledged and
@@ -6,7 +6,12 @@ replaced; a failed read gives a row back and it is taken again); an indexed writ
 either value on a GPU, so _write must name each entry once, with the last value. After every tick, as the next forward
 would see it:
   1. no map write named an (layer, expert) twice (the simulated device keeps the first of two values: the worst case);
-  2. every map entry (rows, bank, band) names a place that holds that expert's weights, completely written.
+  2. every map entry (rows, bank, band) names a place that holds that expert's weights, completely written;
+  3. every band slot is mapped, free or held by one entry in flight, exactly once: a band entry that is not entered
+     (unfit: status 2, or failed: status 3, both simulated) gives its slot back (residency._band_ack; before 1.10.1 a
+     feed's or a band swap's slot was lost for good and the band shrank).
+K31_HAND_FEED=0 (a promoted band member hands its slot to the evicted expert: band swaps, victim -1) runs the same
+checks with failing reads and entries.
   python3 tests/test_map_writes_cpu.py          (in the image, no GPU; "MAP WRITES: ALL PASS")"""
 import contextlib
 import os
@@ -116,10 +121,12 @@ class Ptr:
 class Sim:
     """N layers of 896 experts."""
 
-    def __init__(self, seed, fail=0.0):
+    def __init__(self, seed, fail=0.0, hand=True):
         self.rng = np.random.default_rng(seed)
         self.fail = fail
         self.bad, self.n_merge, self.dups = [], 0, {"row": 0, "bank": 0, "band": 0}
+        self.lost = []                                          # band slots not accounted for (check 3)
+        R.HAND_FEED = hand
         r = self.r = R.Residency.__new__(R.Residency)
         layers = list(range(1, N + 1))
         rank = [self.rng.permutation(E) for _ in range(N)]
@@ -169,7 +176,8 @@ class Sim:
         for k in ("n_bswap", "n_bswap_ok", "n_bswap_skip", "n_ring", "n_ring_drive", "n_ring_err", "n_handfree",
                   "n_handfeed", "n_handfeed_ok", "n_feed", "n_feed_ok", "n_feed_fail", "n_feed_refill", "n_feed_drop",
                   "n_bank", "n_wb", "n_wb_evict", "n_acc", "acc_seen", "eager_tokens", "ring_head", "ring_tail",
-                  "n_done", "n_bytes", "n_read_err", "n_tick", "tick_s", "n_done_log", "bytes_log", "job_s", "ring_rows"):
+                  "n_done", "n_bytes", "n_read_err", "n_tick", "tick_s", "n_done_log", "bytes_log", "job_s", "ring_rows",
+                  "n_band_back", "n_band_unfit", "n_band_err"):
             setattr(r, k, 0)
         r.cw, r.fcredit, r.bcredit, r.credit = np.ones(N), np.zeros(N), np.zeros(N), np.zeros(N)
         r.bank_flight, r.flight, r.wb_flight = {}, {}, []
@@ -263,7 +271,7 @@ class Sim:
                 del self.cmds[s]
                 if ok:
                     self.band[j][slot] = e
-                out.append((s, 1 if ok else 2))
+                out.append((s, 1 if ok else int(self.rng.integers(2, 4))))   # not entered: unfit (2) or failed (3)
         return out
 
     def in_flight(self):
@@ -292,6 +300,14 @@ class Sim:
                 if wrong:
                     self.expect(False, f"{name} map, layer {j}: {wrong[:3]} -> {[int(m[j, e]) for e in wrong[:3]]} holding "
                                        f"{[places[j].get(int(m[j, e])) for e in wrong[:3]]}")
+        r = self.r
+        for j in range(N):                                      # 3. each band slot mapped, free or in flight, once
+            held = [int(x) for x in r.band_slot[j][r.band_slot[j] >= 0]] + [int(x) for x in r.band_free[j]] + \
+                [int(w[3]) for w in r.band_wait if int(w[1]) == j] + \
+                [int(v[2]) for v in r.band_pending.values() if int(v[0]) == j] + \
+                [int(c[1][3]) for c in r.ring_copy if int(c[1][1]) == j]
+            if sorted(held) != list(range(NBAND)) and len(self.lost) < 2000:
+                self.lost.append((NOW[0], j, NBAND - len(set(held)), len(held) - len(set(held))))
 
     def step(self):
         rng, r = self.rng, self.r
@@ -344,21 +360,30 @@ class _Table:
             sim.dev[self.name][j, e] = x
 
 
-def run(name, seed, fail):
+def run(name, seed, fail, hand=True):
     NOW[0] = 0
-    sim = SIM[0] = Sim(seed, fail)
+    sim = SIM[0] = Sim(seed, fail, hand)
     for _ in range(TICKS):
         sim.step()
     r = sim.r
-    d = (f"({NOW[0]} ticks: {sim.n_merge} promotions, {r.n_handfeed_ok} + {r.n_feed_ok} band entries, {r.n_bank} bank refills, "
-         f"{r.n_wb} write-backs, {r.n_read_err} failed reads; named twice in one write: {sim.dups})")
+    d = (f"({NOW[0]} ticks: {sim.n_merge} promotions, {r.n_handfeed_ok} + {r.n_feed_ok} band entries, {r.n_bswap_ok} "
+         f"entered in all, {r.n_bank} bank refills, {r.n_wb} write-backs, {r.n_read_err} failed reads, "
+         f"{getattr(r, 'n_band_back', 0)} band entries not entered ({getattr(r, 'n_band_unfit', 0)} unfit, "
+         f"{getattr(r, 'n_band_err', 0)} failed); named twice in one write: {sim.dups})")
     check(f"{name}: each write names an expert once", not any(sim.dups.values()), d)
     check(f"{name}: every mapped place holds its expert's weights", not sim.bad, str(sim.bad[:3]))
-    check(f"{name}: busy enough to mean something", sim.n_merge > TICKS // 4 and r.n_handfeed_ok + r.n_feed_ok > TICKS // 8
-          and r.n_bank > TICKS // 8)
+    check(f"{name}: busy enough to mean something", sim.n_merge > TICKS // 4 and
+          (r.n_handfeed_ok + r.n_feed_ok if hand else r.n_bswap_ok) > TICKS // 8 and r.n_bank > TICKS // 8)
+    check(f"{name}: every band slot mapped, free or in flight, once, after every tick", not sim.lost,
+          f"(tick, layer, lost, twice): {sim.lost[:4]}")
+    if fail > 0:
+        check(f"{name}: entries not entered, both kinds (their slots came back)",
+              getattr(r, "n_band_unfit", 0) > 0 and getattr(r, "n_band_err", 0) > 0,
+              f"{getattr(r, 'n_band_unfit', 0)} unfit, {getattr(r, 'n_band_err', 0)} failed")
 
 
 run("reads on time or late", 3, 0.0)
 run("some reads and entries fail", 4, 0.03)
+run("K31_HAND_FEED=0 (band swaps), some reads and entries fail", 7, 0.03, hand=False)
 print("MAP WRITES: " + ("ALL PASS" if not fails else f"{len(fails)} FAILED: {fails}"), flush=True)
 sys.exit(1 if fails else 0)
