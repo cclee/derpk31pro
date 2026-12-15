@@ -5,6 +5,19 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 111 for four at once, reading prompts at 3,200 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for over 100 tokens per second.
 
+**New in 1.10.1:** three fixes; nothing else changes.
+
+- Requests with reasoning effort "medium", the default of agent tools such as pi and Hermes Agent, failed with a
+  server error, because Kimi K3.1 Pro has only low, high and max. "medium" is now served as "high".
+- When an expert could not be copied onto the RTX (after a read error, say), its place in the RTX band stayed empty
+  until the next restart, so a drive that returns errors would slowly empty the band. The place now goes to the next
+  expert in line. (We never saw such an entry fail on our stations.) The RTX's helper process also opened every model
+  file once per reading thread, which came close to Docker's default limit of 1,024 open files; its threads now share
+  one copy of each, and it raises the limit at start.
+- The log's advice for a slow drive blamed data that had been read many times. Data that has sat on the drive for a
+  while can slow down whether or not it was read often; rewriting it still brings the speed back
+  ([If the log warns about the model drive](#if-the-log-warns-about-the-model-drive)).
+
 **New in 1.10:** conversations of up to a million tokens, off by default.
 
 - **`CONTEXT=1M`** raises the longest conversation from 262,144 tokens to 1,048,576, the model's own limit ([Long
@@ -19,7 +32,7 @@ some of that closeness for over 100 tokens per second.
   the small model that guesses words ahead in 8 bits: room for 1.73 conversations of 262,144 tokens instead of 1.42,
   at the same speed. Keeping the attention's own keys and values in 4 bits is not offered.
 
-Upgrading from 1.9: pull; nothing to download or build.
+Upgrading from 1.9 or 1.10: pull and restart; nothing to download or build.
 
 Notes on earlier versions are in the [release notes](https://github.com/chronarion/derpk31pro/releases).
 
@@ -761,10 +774,13 @@ likely first:
 - **The store is not on a local NVMe drive.** Network shares, USB drives, SATA drives and RAID sets of slower disks
   are much slower. Move the record store (`HI2_DIR`) to a local PCIe NVMe drive.
 - **The drive is hot.** The check line shows its temperature; above about 70 C many drives slow themselves down.
-- **The data has been read very many times.** Some NVMe drives read data slower after it has been read heavily
-  ("read disturbance"; [Park et al., SIGMETRICS 2026](https://arxiv.org/abs/2608.14073) measured its effect on 15
-  drives), and the engine reads its records over and over. A user who hit this got the speed back by rewriting the
-  data: copy the record store to a new folder and point `HI2_DIR` at the copy.
+- **The data has sat on the drive for a while.** On some drives, data written a while ago can read much slower than
+  freshly written data, whether or not it has been read often. In the report behind
+  [issue #1](https://github.com/chronarion/derpk31pro/issues/1), model files read about once per start had slowed to
+  0.3 GB/s while new data on the same drive read at 12 GB/s. On one of our drives, old files read at 3.6 to 9.3 GB/s
+  and at 13 to 14 GB/s once rewritten, and the experts the engine reads at every start were no slower than ones it
+  never reads. Rewriting brings the speed back: copy the record store to a new folder and point `HI2_DIR` at the copy
+  (or run the store build again).
 - **The drive is a Gen4 drive.** It works, at about half the read speed of a Gen5 drive.
 
 A drive that wakes up from power saving can make the first reads after an idle period slow; that does not affect
