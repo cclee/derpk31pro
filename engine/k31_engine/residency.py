@@ -81,6 +81,17 @@ HAND_FEED = os.environ.get("K31_HAND_FEED", "0") == "1"
 # K31_CREDIT_WEIGHTS=FILE ({"layers": {"<layer>": w}}, mean 1): promotion, bank and feed credit accrue per layer x w,
 # and the "largest gains first" orders use w x gain (the pipeline is capacity-bound, layers' gains differ)
 CREDIT_WEIGHTS = os.environ.get("K31_CREDIT_WEIGHTS", "")
+# K31_RES_PROMPT_PRICE=FILE (start-up; unset, empty or 0: off): a JSON table {"layers": {"<layer>": price}}, one integer
+# of 1 .. 2^19 - 1 for every MoE layer (profiles/price-prompt-2bit.json: the sensitivity study's 2-bit error by layer,
+# mean 1,024). The ticks of a prompt step (the ticks inside a prompt chunk's forward and the one after it) then take
+# their promotions in one order across layers, by price x the swap's score gain, several a layer within its credit
+# (_swaps_price); the ticks of a prompt's last chunk and of decode steps keep the rounds of one swap a layer, ordered by
+# credit weight x gain. The hook tells a step's kind from the scheduler's output (plast.py). Both orders draw on the
+# same credits and the same in-flight cap.
+PRICE_FILE = os.environ.get("K31_RES_PROMPT_PRICE", "")
+PRICE_FILE = "" if PRICE_FILE == "0" else PRICE_FILE
+PRICE_MAX = 1 << 19
+PRICE_ROWS = 17                    # a prompt chunk: a request reading more than 16 rows in a step (the prompt path's)
 # K31_BAND_RING=R (> 0): a band entrant that holds a Grace bank record enters from it: a
 # worker copies the record into a row of the sidecar's /dev/shm ring (<segment>.rec, R rows, created and pinned by the
 # sidecar) and the entry is posted with rec = row + 1, so the sidecar reads nothing from the model drive for it; the
@@ -113,7 +124,27 @@ def _install_join(res) -> None:
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")                  # noqa: E731
 
 
+def price_table(path: str, idx) -> np.ndarray:
+    """K31_RES_PROMPT_PRICE's table for the layers idx (int64, in their order); raises on a missing layer or a value
+    that is not an integer in 1 .. 2^19 - 1."""
+    import json
+    raw = json.load(open(path))
+    tab = raw.get("layers", raw)
+    out = []
+    for i in idx:
+        v = tab.get(str(int(i)))
+        if not isinstance(v, int) or isinstance(v, bool) or not 0 < v < PRICE_MAX:
+            raise ValueError(f"K31_RES_PROMPT_PRICE={path}: layer {i}: {v!r}, not an integer in 1 .. {PRICE_MAX - 1}")
+        out.append(v)
+    return np.array(out, dtype=np.int64)
+
+
 class Residency:
+    # K31_RES_PROMPT_PRICE's state when off (also for objects built without __init__, as the CPU tests build them)
+    price = None
+    prompt_price = False
+    n_price = n_price_swaps = 0
+
     def __init__(self, layers: dict, native_dir: str, promote: float, workers: int, dev, write_expert,
                  store: str = "", layout: dict = None, bank_promote: float = 0.0):
         self.idx = sorted(layers)
@@ -182,6 +213,16 @@ class Residency:
             raw = json.load(open(CREDIT_WEIGHTS))
             wmap = {int(k): float(v) for k, v in raw.get("layers", raw).items()}
             self.cw = np.array([wmap.get(st.idx, 1.0) for st in self.st])
+        # K31_RES_PROMPT_PRICE: the price by layer (None: off); prompt_price: the hook's flag for the step being ticked
+        self.price = price_table(PRICE_FILE, self.idx) if PRICE_FILE else None
+        self.prompt_price = False
+        self.n_price = self.n_price_swaps = 0
+        if self.price is not None:
+            late = [k for k, i in enumerate(self.idx) if int(i) >= 48]
+            share = 100.0 * self.price[late].sum() / self.price.sum()
+            _LOG(f"K31_RES_PROMPT_PRICE: a prompt chunk's ticks take their promotions in one order across layers, by "
+                 f"price x gain ({PRICE_FILE}: {self.price.min()}-{self.price.max()}, layers 48 and later {share:.1f}% "
+                 f"of the price); a prompt's last chunk and decode steps keep the rounds of one swap a layer")
         self.fcredit = np.zeros(n)
         self.feed_bjobs = []                                 # (j, victim, bank slot): refills queued by acked entries
         self.n_feed = self.n_feed_ok = self.n_feed_fail = self.n_feed_refill = self.n_feed_drop = 0
@@ -420,6 +461,7 @@ class Residency:
         self.pend_t.zero_()
         self.acc_seen = 0
         self.eager_tokens = 0
+        self.prompt_price = False
         self.credit[:] = 0
         self.bcredit[:] = 0
         self.fcredit[:] = 0
@@ -634,11 +676,15 @@ class Residency:
         jobs = []
         if scores is not None and self.P > 0:                                   # 3. swaps, all layers at once
             self.credit = np.minimum(self.credit + self.P * ntok * self.cw, np.maximum(1.0, self.P * ntok * self.cw) + 1.0)
-            for _ in range(0 if "swaps" in pause else min(4, int(self.credit.max()))):   # up to 4 swaps per layer
-                n0 = len(jobs)
-                self._swaps_all(scores, upd, jobs)
-                if len(jobs) == n0:
-                    break
+            if self.price is not None and self.prompt_price and "swaps" not in pause:   # K31_RES_PROMPT_PRICE: a
+                self.n_price += 1                                                    # prompt step's promotions in
+                self._swaps_price(scores, upd, jobs)                                 # one order by price x gain
+            else:
+                for _ in range(0 if "swaps" in pause else min(4, int(self.credit.max()))):   # up to 4 swaps per layer
+                    n0 = len(jobs)
+                    self._swaps_all(scores, upd, jobs)
+                    if len(jobs) == n0:
+                        break
         t = self._lap("swaps", t)
         bjobs = []
         if scores is not None and self.PB > 0 and self.G:                       # 3b. bank refills, all layers
@@ -849,6 +895,67 @@ class Residency:
             jobs.append((j, e, row, v))
             self.credit[j] -= 1
         self.credit[cl] = np.minimum(self.credit[cl], np.where(np.isin(np.arange(cl.size), do), self.credit[cl], 1.0))
+
+    def _price_scores(self, scores, cl):
+        S = scores[cl]
+        if PROMOTE_BAND_MARGIN != 1.0 and self.band_slot is not None:       # (as _swaps_all)
+            S = np.where(self.band_slot[cl] >= 0, S / PROMOTE_BAND_MARGIN, S)
+        return S
+
+    def _swaps_price(self, scores, upd, jobs) -> None:
+        """K31_RES_PROMPT_PRICE: a prompt step's promotions in one order across layers. Layer j (with credit) offers,
+        for k = 0, 1, ...: its k-th best-scored expert that is neither resident nor coming (ties: the lower id) against
+        its k-th weakest-scored resident expert (ties: the lower id), while the entrant scores more and k is under the
+        layer's credit; value = price[j] x (the entrant's score - the victim's). The room (_swaps_all's) takes the
+        largest values first (ties: the lower layer, then the lower k). Afterwards a layer with a swap still on offer
+        keeps its credit and the others keep at most one swap's (as _swaps_all). A layer's values fall with k, so the
+        order is a merge of the layers' heads: each step takes the largest head and moves that layer on by one."""
+        room = min(self._caps()[0] - len(self.flight), len(self.free)) - len(jobs)
+        cl = np.nonzero(self.credit >= 1)[0]
+        if room <= 0 or cl.size == 0:
+            return
+        S = self._price_scores(scores, cl)
+        res = self.resident[cl]
+        cs = np.where(res | self.coming_m[cl], -np.inf, S)       # outsiders at the call's start
+        ms = np.where(res, S, np.inf)                            # residents at the call's start
+        best, worst = cs.max(1), ms.min(1)
+        cap = np.minimum(self.credit[cl], room).astype(np.int64)  # swaps a layer may take (credit >= 1: at least 1)
+        price = self.price[cl].astype(np.float64)
+        ar = np.arange(cl.size)
+        e_h, m_h = cs.argmax(1), ms.argmin(1)                    # the heads (argmax / argmin: ties to the lower id)
+        gain = cs[ar, e_h] - ms[ar, m_h]
+        val = np.where(gain > 0, gain.astype(np.float64) * price, -np.inf)
+        taken = np.zeros(cl.size, dtype=np.int64)
+        for _ in range(room):
+            i = int(val.argmax())                                # the largest head (ties: the lower layer)
+            if not val[i] > -np.inf:
+                break
+            j, e, v = int(cl[i]), int(e_h[i]), int(m_h[i])
+            row = int(self.row_of[j][v])
+            self.row_of[j][v] = -1
+            self.resident[j, v] = False
+            self.res[j].pop(row, None)
+            self.coming_m[j, e] = True
+            upd.append((j, v, -1))
+            jobs.append((j, e, row, v))
+            self.credit[j] -= 1
+            self.n_price_swaps += 1
+            taken[i] += 1
+            cs[i, e], ms[i, v] = -np.inf, np.inf                 # the layer's next pair
+            val[i] = -np.inf
+            if taken[i] < cap[i]:
+                e_h[i], m_h[i] = cs[i].argmax(), ms[i].argmin()
+                g = cs[i, e_h[i]] - ms[i, m_h[i]]
+                if g > 0:
+                    val[i] = float(g) * price[i]
+        offer = (best > worst) & np.isfinite(best) & np.isfinite(worst)
+        t = np.nonzero(taken)[0]
+        if t.size:                                               # the layers that changed: their offer now
+            r2 = self.resident[cl[t]]
+            b2 = np.where(r2 | self.coming_m[cl[t]], -np.inf, S[t]).max(1)
+            w2 = np.where(r2, S[t], np.inf).min(1)
+            offer[t] = (b2 > w2) & np.isfinite(b2) & np.isfinite(w2)
+        self.credit[cl] = np.minimum(self.credit[cl], np.where(offer, self.credit[cl], 1.0))
 
     def _band_busy(self) -> int:
         """Band entries posted and not acknowledged, waiting for their slot, or being copied into the ring."""
@@ -1091,6 +1198,15 @@ class Residency:
         if self.accepted:
             msg += f", {self.n_acc - getattr(self, 'n_acc_log', 0)} accepted tokens credited"
             self.n_acc_log = self.n_acc
+        if self.price is not None:
+            ps = getattr(self, "pend_src", None)
+            dp = self.n_price_swaps - getattr(self, "n_pswaps_log", 0)
+            msg += (f", {self.n_price - getattr(self, 'n_price_log', 0)} ticks took {dp} promotions by price "
+                    f"(K31_RES_PROMPT_PRICE)")
+            if ps is not None:
+                msg += (f" (since start: {ps.n_prompt} prompt steps, {ps.n_last} of them a prompt's last, by rounds; "
+                        f"{ps.n_unknown} requests of unknown length)")
+            self.n_price_log, self.n_pswaps_log = self.n_price, self.n_price_swaps
         if self.last_stats is not None:
             tot = self.last_stats.sum(0).astype(np.float64)
             if tot[3] > 0:

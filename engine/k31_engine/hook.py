@@ -110,6 +110,7 @@ _LAST_MOE = [-1]                                            # index of the last 
 _FIRST_MOE = [-1]                                           # index of the first MoE layer (K31_RES_STREAM eager join)
 LM_HEAD = [None]                                            # the target model's LM head weight (force.py)
 _STEPS = [0]                                                # execute_model calls (residency.py logs the rate)
+_PEND: list = [None]                                        # K31_RES_PROMPT_PRICE: plast.PromptEnds once serving
 SELFCHECK = os.environ.get("K31_SELFCHECK", "1") == "1"
 WINDOW_TEST = os.environ.get("K31_WINDOW_TEST", "0") == "1"   # capture test: a side-stream window per MoE layer
 _WIN = {"side": None, "ev": None, "buf": None}
@@ -2058,6 +2059,16 @@ def _patch_runner(module) -> None:
             except TypeError:
                 per = []
             _SPLIT["decode"] = bool(per) and ntok <= SPLIT_MAX and max(per) <= _SPLIT["P"]
+        if _RES and getattr(_RES[0], "price", None) is not None:   # K31_RES_PROMPT_PRICE: whether this step's
+            _p = _l = False                                      # ticks take their promotions by price: a prompt
+            if so is not None:                                   # chunk that is not its prompt's last (plast.py),
+                if _PEND[0] is None:                             # from the scheduler's output
+                    from . import plast
+                    from .residency import PRICE_ROWS
+                    _PEND[0] = plast.PromptEnds(PRICE_ROWS)
+                    _RES[0].pend_src = _PEND[0]                  # (its counts in the residency's line)
+                _p, _l = _PEND[0].update(so)
+            _RES[0].prompt_price = _p and not _l
         _IN_EXEC[0] = True                                       # the prompt path may tick the residency (serving
         try:                                                     # steps only: never the start-up's profile run,
             out = orig_exec(self, *args, **kwargs)               # whose promotions would land during graph capture)
