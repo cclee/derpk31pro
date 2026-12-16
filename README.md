@@ -5,6 +5,18 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 111 for four at once, reading prompts at 3,200 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for over 100 tokens per second.
 
+**New in 1.12:** the rows of long prompts closer to the official model, at the same speed.
+
+- **Prompts** (`default` and `fast`): while a prompt is read, the experts it needs now move into GPU memory first in the
+  layers where a 2-bit copy costs the most, several at a time, instead of one per layer in turn ([How experts are chosen
+  for GPU memory](#how-experts-are-chosen-for-gpu-memory)). Over the last 4,097 tokens of six long prompts on `default`,
+  the rows inside the prompts read KLD 0.0564 against 0.0597 and 0.0585 for two starts without it the same day (0.0432
+  against 0.0457 and 0.0456 over all of those tokens; the decoded rows 0.0325 against 0.0343 and 0.0352); speed
+  unchanged (decode and prompts within 1%, inside the two starts' own spread).
+
+Upgrading from 1.11: pull and restart; nothing to download or build. `K31_RES_PROMPT_PRICE=0` brings back 1.11's
+behaviour.
+
 **New in 1.11:** answers closer to the official model, at the same speed.
 
 - The first projection of each of the model's 69 linear-attention layers now comes from a folder made ahead of time,
@@ -91,6 +103,14 @@ with the settings `fast` had before).
 | `fast-nortx` | 0.118 / 0.121 (science questions only) | 2.39 (science questions only) | not measured | not measured | 0.1006 / 0.0756 |
 | the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 |
 
+- **What 1.12 measured** (12-15, on one DGX Station, the KLD harness as in 1.11, one start each in this order: `default`
+  as 1.11, with prompt promotions by price, as 1.11 again). Prompt promotions by price, on `default`: over the last
+  4,097 tokens of six long prompts 0.0432 against 0.0457 and 0.0456 (0.0024 lower; the two starts without it differed by
+  0.0001), on the rows inside the prompts 0.0564 against 0.0597 and 0.0585 (0.0027 lower; 0.0012), on the decoded rows
+  0.0325 against 0.0343 and 0.0352. KLD on fixed text, where each prompt is one chunk and nothing changes: 0.0392
+  against 0.0387 and 0.0390. Engine steps a second at 1 / 2 / 4 conversations 30.83 / 40.83 / 49.68 against 30.53 /
+  41.33 / 49.25 and 30.32 / 40.69 / 48.86 (one 60-second run at 1 and 2, three at 4); prompts of 32K / 128K tokens 3,750
+  / 4,036 tokens/s against 3,760 / 4,052 and 3,738 / 4,037. The change holds nothing more in GPU memory.
 - **What 1.11 measured** (12-15, `default`, on the same station as 1.9's measurement, the KLD harness as there): two
   starts with the input projections rounded at start-up, as in 1.10.1, and one start with 1.11's folder between them.
   KLD on fixed text 0.0409 and 0.0406 without it, 0.0393 with it (0.0014 lower, 3.6%; the two starts without it
@@ -335,7 +355,12 @@ usage should buy KLD at no speed cost, or speed at the same KLD.
 When decoding, a policy decides which CPU-memory picks are staged and which get the average (see
 [Policies](#policies)). When reading a prompt, every CPU-memory pick is staged (each layer's copies stream in once per 4,096-token chunk),
 the RTX gets each layer's band picks in one bulk request instead of one per eight tokens, and the tiers keep adapting
-while the prompt is read, so the prompt's own rows are computed about as well as decoded ones.
+while the prompt is read, so the prompt's own rows are computed about as well as decoded ones. Since 1.12 a prompt's
+moves into GPU memory go first to the layers where a 2-bit copy costs the most: the sensitivity study's 2-bit error per
+layer (`engine/profiles/price-prompt-2bit.json`) times how much more the incoming expert is needed than the one it
+replaces orders the moves of all layers at once, several a layer where they are worth it, within the same budget of
+moves; a prompt's last chunk and decoding keep one move a layer at a time, so the answer's first tokens find the experts
+they need (`K31_RES_PROMPT_PRICE`; the profiles without the RTX keep that rule throughout).
 
 The tiers follow the conversation. Every token, the engine scores which experts the recent tokens needed; the
 strongest ones not yet in GPU memory are read from the drive and swap in for the weakest, the CPU-memory copies are
@@ -717,6 +742,7 @@ compared only within one protocol. Most of this history built what are now the `
 | **Band and CPU-memory sizes per layer** | The RTX band and the CPU-memory copies split between layers the same way, and 5,000 more CPU-memory copies. | 0.0854 to 0.0797 (paired -0.0050); predicted 512-sequence headline 0.061. |
 | **262 more experts without the RTX (1.1)** | The memory the allocator frees beyond what 8,192-token chunks need holds 262 more resident experts on `nortx` (9,652), sized so the lowest free memory at a prompt chunk stays near 1.0's 1.5 GiB over a one-hour soak extrapolated to 72 hours. | 0.0616 to 0.0598 on the KLD screen (decode rows, paired -2.8%). |
 | **Input projections made ahead of time (1.11)** | The first projection of each of the 69 linear-attention layers is rounded to 4 bits from each layer's input statistics on held-out text, its rounding errors carried forward so that they cancel in what the layer computes ([inproj-file.md](docs/inproj-file.md)), instead of each weight to the nearest value at start-up. | Fixed text 0.0409 and 0.0406 (two starts without it) to 0.0393, long prompts 0.0494 and 0.0473 to 0.0456; the same speed. In the reference runner it removed 69% of what the plain rounding of these projections costs. |
+| **A prompt's moves by price (1.12)** | While a prompt is read, the experts it needs move into GPU memory first in the layers where a 2-bit copy costs the most (the sensitivity study's 2-bit error per layer), several a layer, in one order by price times how much more the expert is needed; a prompt's last chunk and decoding keep one move a layer at a time (`K31_RES_PROMPT_PRICE`). | `default`, the last 4,097 tokens of six long prompts: inside the prompts 0.0597 and 0.0585 (two starts without it) to 0.0564, all of them 0.0457 and 0.0456 to 0.0432; speed unchanged (within 1%). |
 | **Staged experts serve every row** | A record staged for a token's strong pick also serves that expert's other picks in the verify block (`K31_STAGE_ALL`), and the band's 8 slots per call go to the experts whose rows are most likely to be accepted (`K31_BAND_PRIOR`). | 0.0752 to 0.0702 at the same speed. |
 
 Two choices raise the KLD we report on purpose: the engine learns which experts matter only from tokens the model
@@ -835,6 +861,7 @@ overridden when starting (`K31_X=... engine/k31.sh up`).
 | `K31_BAND_PRIOR` | 1,0.69,0.43,0.24,0.14 | the band's slots by each verify row's chance of being accepted |
 | `K31_PROMOTE`, `K31_BANK_PROMOTE` | 0.1, 0.08 | how fast GPU memory and the CPU-memory copies follow the conversation (per layer per token) |
 | `K31_HAND_FEED`, `K31_CREDIT_WEIGHTS` | 1, `credit-weights.json` | band slots refilled from CPU memory; adaptation speed weighted per layer |
+| `K31_RES_PROMPT_PRICE` | `price-prompt-2bit.json` (`nortx`, `fast-nortx`: 0) | while a prompt is read, its moves into GPU memory go first to the layers where a 2-bit copy costs the most, several a layer; 0: one move a layer at a time, as in 1.11 (1.12) |
 | `K31_CUT_MEAN` | `/means/k31-fmeans.safetensors` | the average substitute for skipped picks (empty: none) |
 | `K31_DENSE_FMT` | int8 / FP8 / MXFP4 / W8A16 per layer kind | the dense layers' 8-bit forms |
 | `K31_DSA_FUSED` | on | the sparse-attention layers' small decode kernels fused (bit-exact) |
