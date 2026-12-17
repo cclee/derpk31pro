@@ -5,6 +5,20 @@ answered right (average of three runs; Moonshot reports 94.2%, 186.5 of 198), at
 conversation and 111 for four at once, reading prompts at 3,200 to 4,100 tokens per second. A `fast` profile trades
 some of that closeness for over 100 tokens per second.
 
+**New in 1.13:** a conversation's next turn starts sooner.
+
+- **Next turns** (`default` and `fast`): the last 1-64 tokens of a prompt are now read with its last chunk, and the
+  state the next turn picks up from is saved from inside that chunk, instead of reading those tokens in a step of their
+  own ([Conversations that come back](#conversations-that-come-back)). On nine public agent sessions replayed turn by
+  turn on `default`, a next turn's first token came 0.51 s sooner on average (1.68 s against 2.20 and 2.16 s for two
+  starts without it the same day); follow-ups of 2,048 and 10,000 new tokens on a 13K-token conversation about 1.0 and
+  0.8 s sooner; closeness and decoding as before.
+- Before 1.13, raising `DRAFTS` (or `MAX_SEQS`) above the profiles' values could quietly send short prompts through a
+  less exact path. 1.13 caps vLLM's captured graphs so that cannot happen, and refuses settings that would reach it; the
+  profiles' own settings do not change.
+
+Upgrading from 1.12: pull and restart; nothing to download or build. `K31_PROMPT_FOLD=0` brings back 1.12's behaviour.
+
 **New in 1.12:** the rows of long prompts closer to the official model, at the same speed.
 
 - **Prompts** (`default` and `fast`): while a prompt is read, the experts it needs now move into GPU memory first in the
@@ -103,6 +117,19 @@ with the settings `fast` had before).
 | `fast-nortx` | 0.118 / 0.121 (science questions only) | 2.39 (science questions only) | not measured | not measured | 0.1006 / 0.0756 |
 | the official model, for scale | 0.003 | under 0.01 on science questions, up to 0.8 on chat | 0 | | 0 / 0 |
 
+- **What 1.13 measured** (12-17, `default`, on one DGX Station, the KLD harness as in 1.12, one start each in this
+  order: without the fold, with it, without it again). Next turns of nine public agent sessions (108 turns, one at a
+  time): first token 1.68 s on average against 2.20 and 2.16 (median 1.47 against 2.11 and 2.07); those whose prompt
+  ended 17 to 64 tokens past a 64-token boundary 1.69 s against 2.29, the others 1.63 against 1.61. Follow-ups on a
+  13K-token conversation, 128 / 2,048 / 10,000 new tokens: 3.02 / 1.60 / 2.97 s against 1.59 / 2.63 / 3.82 and 1.55 /
+  2.58 / 3.79 (the first 128-token follow-up with the fold included a one-time GPU kernel build of about 3 s for a chunk
+  size this machine had not run before, which the starts without the fold paid elsewhere; the second read 1.30 s
+  against 1.47 and 1.46). Prompts of 23K to 35K tokens 3,553 tokens/s against 3,512 and 3,506. KLD on fixed text
+  0.0379 against 0.0388; over the last 4,097 tokens of six long prompts 0.0440 against 0.0450 and 0.0451 (the rows
+  inside the prompts 0.0579 against 0.0587 and 0.0584). Engine steps a second at 1 / 4 conversations 30.34 / 50.64
+  against 30.67 / 48.59. The GPU memory left at a prompt chunk's peak 6,920 MiB against 6,804 and 6,804. A 20K-token
+  conversation pushed out of GPU memory came back from CPU memory to the same place with the fold as without it
+  (24,640 tokens against 24,640).
 - **What 1.12 measured** (12-15, on one DGX Station, the KLD harness as in 1.11, one start each in this order: `default`
   as 1.11, with prompt promotions by price, as 1.11 again). Prompt promotions by price, on `default`: over the last
   4,097 tokens of six long prompts 0.0432 against 0.0457 and 0.0456 (0.0024 lower; the two starts without it differed by
@@ -466,6 +493,15 @@ one). Since 1.6 the engine also keeps that context in CPU memory: a conversation
 copied back when it returns instead of being read again from its first token. The copies are exact: a conversation
 continues as if it had stayed in GPU memory.
 
+Since 1.13 the last few tokens of a prompt cost no step of their own. A next turn picks up the state of the
+linear-attention layers at the prompt's last 64-token boundary, so vLLM ends a prompt's last chunk there and reads the 1
+to 64 tokens after it in a step of their own, a forward of its own on one station once it has more than 16 rows. The
+engine now reads those tokens with the last chunk and saves the state at the boundary from inside it, into a cache block
+of its own that the store in CPU memory keeps as it keeps vLLM's (`K31_PROMPT_FOLD`, `k31_engine/fold.py`; on in the
+profiles with the RTX, off without it and with `CONTEXT=1M`, where it was not measured). On nine agent sessions replayed
+turn by turn, next turns started 0.51 s sooner on average; those whose prompt ended 17 to 64 tokens past a 64-token
+boundary 0.60 s sooner.
+
 | A conversation that comes back (DGX Station, `default`) | First token |
 |---|---|
 | 64K tokens, still in GPU memory | 2.27 s |
@@ -506,6 +542,7 @@ four of 240K. A restart empties the store.
 | `K31_KV_HOST_MIN_HIT` | 1024 | a shorter match in CPU memory is read again instead of copied |
 | `K31_KV_HOST_DEMOTE` | 1 | when the store is full, a conversation's own superseded turns go first |
 | `K31_KV_HOST_AUDIT` | 0 | checks that no request reuses context written under another cache salt |
+| `K31_PROMPT_FOLD` | 1 (`nortx`, `fast-nortx`, `CONTEXT=1M`: 0) | a prompt's last 1-64 tokens read with its last chunk, the state at its last 64-token boundary saved from inside it; 0: a step of their own, as in 1.12 (1.13) |
 
 `k31_engine/kvtier.py` describes what the engine adds to vLLM's connector (among it a fix for prompts whose length
 is a multiple of 64, whose last piece vLLM did not copy).
@@ -858,6 +895,7 @@ overridden when starting (`K31_X=... engine/k31.sh up`).
 | `K31_STAGE_ALL`, `K31_STAGE_ROWS` | on, 8,8,4,2,2 (`nortx`: 4,4,4,2,2; `fast`: none; `fast-nortx`: 4,4,2,1,1) | a staged expert serves all of its picks; per-row staging caps |
 | `K31_STAGE_CAP`, `K31_STAGE_SP`, `K31_STAGE_PRIOR` | 6, 8, 1,0.69,0.43,0.24,0.14 (`nortx`: 6, 4; `fast`: none) | at most this many copies staged per call; the ranks the staging plan considers; slots ordered by each row's chance of being accepted |
 | `K31_DECODE_SPLIT`, `K31_DECODE_JOINT` | on, 2 | several conversations: each one's rows keep the one-conversation budgets; shared dense parts and one MegaMoE launch for all of them (bit for bit the split's results) |
+| `K31_DECODE_SPLIT_MAX` | 40 | the largest decode batch split by conversation, and since 1.13 the largest CUDA graph: `k31.sh` holds vLLM's graphs at this many rows (below `K31_BAND_BULK_MIN`, 48, with the RTX) when more drafts or conversations would raise them, and the engine refuses a larger one |
 | `K31_BAND_PRIOR` | 1,0.69,0.43,0.24,0.14 | the band's slots by each verify row's chance of being accepted |
 | `K31_PROMOTE`, `K31_BANK_PROMOTE` | 0.1, 0.08 | how fast GPU memory and the CPU-memory copies follow the conversation (per layer per token) |
 | `K31_HAND_FEED`, `K31_CREDIT_WEIGHTS` | 1, `credit-weights.json` | band slots refilled from CPU memory; adaptation speed weighted per layer |
