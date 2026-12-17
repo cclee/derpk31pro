@@ -350,6 +350,22 @@ up() {
   # step's verify block from the drafter's confidence and a measured cost curve)
   [ "$KV_DRAFT" = fp8 ] && SPEC_EXTRA="${SPEC_EXTRA:+$SPEC_EXTRA,}\"kv_cache_dtype\":\"fp8\""
   [ -n "${DRAFTS:-}" ] && SPEC_ARGS=(--speculative-config "{\"model\":\"/draft\",\"num_speculative_tokens\":$DRAFTS,\"method\":\"dspark\",\"draft_sample_method\":\"${DRAFT_SAMPLE:-probabilistic}\"${DRAFT_REJECT:+,\"rejection_sample_method\":\"$DRAFT_REJECT\"}${SPEC_EXTRA:+,$SPEC_EXTRA}}")
+  # CUDA graphs (since 1.13): vLLM captures batches of up to max_num_seqs x (1 + drafts) x 2 rows (40 with the
+  # profiles' 4 conversations and 4 drafts, 64 at 7 drafts). Inside a graph, a MoE call of more rows than
+  # K31_DECODE_SPLIT_MAX (40) runs the one-round plan (16 staged records a layer, no RTX band) instead of the prompt
+  # path, so a prompt piece of that many tokens would be read less closely. When vLLM's default would be larger, the
+  # largest graph is held at K31_DECODE_SPLIT_MAX (--compilation-config max_cudagraph_capture_size); the engine refuses
+  # to start with a larger one, or with one at or above K31_BAND_BULK_MIN (48) and the RTX band (k31_engine/hook.py).
+  CAPTURE_ARGS=()
+  _gdef=$(( ${MAX_SEQS:-4} * (1 + ${DRAFTS:-0}) * 2 )); [ "$_gdef" -gt 512 ] && _gdef=512
+  _gmax=${K31_DECODE_SPLIT_MAX:-40}; _gwhy=K31_DECODE_SPLIT_MAX
+  if [ "${K31_BAND_N:-0}" != 0 ] && [ "${K31_BAND_BULK:-0}" = 1 ] && [ "$_gmax" -ge "${K31_BAND_BULK_MIN:-48}" ]; then
+    _gmax=$(( ${K31_BAND_BULK_MIN:-48} - 1 )); _gwhy="below K31_BAND_BULK_MIN"
+  fi
+  if [ -z "${EAGER:-}" ] && [ "$_gdef" -gt "$_gmax" ]; then
+    CAPTURE_ARGS=(--compilation-config "{\"max_cudagraph_capture_size\":$_gmax}")
+    log "CUDA graphs up to $_gmax rows (vLLM's default here: $_gdef = ${MAX_SEQS:-4} conversations x (1 + ${DRAFTS:-0} drafts) x 2; $_gwhy)"
+  fi
   # KDA_RECOVER (since 1.7 on by default): vLLM's RecoverSSM path for the linear-attention (KDA) layers
   # (--use-replayssm). A running conversation keeps one saved state instead of one per draft position: each decode
   # step checks the drafts from that one state without saving a state per row, and after sampling one commit rebuilds
@@ -552,7 +568,7 @@ json.dump(c, open(sys.argv[3], "w"), indent=2)' "$MODEL/preprocessor_config.json
     --quantization ${QUANT:-fp8_per_block} ${QUANT_CONFIG:+--quantization-config "$QUANT_CONFIG"} --kv-cache-dtype ${KV_DTYPE:-fp8} \
     --gpu-memory-utilization ${GPU_UTIL:-0.92} ${KV_BYTES:+--kv-cache-memory-bytes $KV_BYTES} \
     --max-model-len $MAXLEN --max-num-seqs ${MAX_SEQS:-4} --max-num-batched-tokens ${MAX_BATCHED:-2048} \
-    --disable-flashinfer-autotune ${EAGER:+--enforce-eager} "${SPEC_ARGS[@]}" "${RECOVER_ARGS[@]}" ${PREFIX_UNIT:+--prefix-match-unit $PREFIX_UNIT} \
+    --disable-flashinfer-autotune ${EAGER:+--enforce-eager} "${SPEC_ARGS[@]}" "${CAPTURE_ARGS[@]}" "${RECOVER_ARGS[@]}" ${PREFIX_UNIT:+--prefix-match-unit $PREFIX_UNIT} \
     "${KV_ARGS[@]}" "${ATTN_ARGS[@]}" \
     "${HARNESS_ARGS[@]}" "${GEN_ARGS[@]}" \
     --tool-call-parser kimi_k3 --reasoning-parser kimi_k3 --enable-auto-tool-choice \

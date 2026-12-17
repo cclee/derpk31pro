@@ -1385,6 +1385,7 @@ def _bind(runner) -> None:
         raise RuntimeError("K31_STAGE_SP=8 needs K31_DECODE_SPLIT=1 (the wider plan takes calls of up to 8 rows)")
     if STAGE_CAP is not None and not 1 <= STAGE_CAP <= SLOTS:
         raise RuntimeError(f"K31_STAGE_CAP={STAGE_CAP} outside 1..{SLOTS}")
+    _check_graph_rows(runner)
     if DECODE_SPLIT:
         off = [n for n, v in (("K31_DEFER", DEFER), ("K31_PRESTAGE", PRESTAGE), ("K31_MEGAMOE_NOPREP", NOPREP),
                               ("K31_LATE", LATE), ("K31_WINDOW_TEST", WINDOW_TEST)) if v]
@@ -1667,6 +1668,38 @@ def _bind_joint(dev, layout) -> None:
             f"block j stages into slot group (layer + j) % {GROUPS})" if DECODE_JOINT >= 2 else "")
          + f"; e.g. {4 * _SPLIT['P']} rows -> dense chunks of {[cb - ca for ca, cb, _ in dense_chunks(e4)]} rows"
          + (f"; check of the first {JOINT_CHECK} eager batches per layer" if JOINT_CHECK else ""))
+
+
+def _graph_rows(runner) -> int:
+    """The largest batch vLLM captures into a CUDA graph, in rows (0 without graphs)."""
+    cc = getattr(getattr(runner, "vllm_config", None), "compilation_config", None)
+    try:
+        sizes = [int(s) for s in (getattr(cc, "cudagraph_capture_sizes", None) or [])]
+        return max(sizes) if sizes else int(getattr(cc, "max_cudagraph_capture_size", 0) or 0)
+    except Exception:                                    # noqa: BLE001
+        return 0
+
+
+def _check_graph_rows(runner) -> None:
+    """The largest captured graph stays within the decode split (K31_DECODE_SPLIT_MAX) and, with the RTX band, below
+    its bulk prompt chunks (K31_BAND_BULK_MIN): inside a graph a MoE call of more rows runs the one-round plan (16
+    staged records a layer, no RTX band) instead of the prompt path, so a prompt piece of that many tokens would be read
+    less closely. vLLM's default is max_num_seqs x (1 + drafts) x 2 rows (64 at 7 drafts); k31.sh holds it at
+    K31_DECODE_SPLIT_MAX when the default would be larger."""
+    g = _graph_rows(runner)
+    if not g or MODE == "hbm":
+        return
+    bulk = bool(BAND_N and BAND_BULK)
+    bad = ([f"above K31_DECODE_SPLIT_MAX={SPLIT_MAX}"] if g > SPLIT_MAX else []) \
+        + ([f"at or above K31_BAND_BULK_MIN={BAND_BULK_MIN}"] if bulk and g >= BAND_BULK_MIN else [])
+    if bad:
+        cap = min(SPLIT_MAX, BAND_BULK_MIN - 1) if bulk else SPLIT_MAX
+        raise RuntimeError(f"K31: the largest CUDA graph holds {g} rows, {' and '.join(bad)}: prompt pieces of up to {g} "
+                           f"tokens would replay it and be read with the decode plan instead of the prompt path. Start "
+                           f"with --compilation-config '{{\"max_cudagraph_capture_size\":{cap}}}' (k31.sh passes it "
+                           f"when vLLM's default would be larger), or fewer drafts or conversations")
+    _LOG(f"CUDA graphs up to {g} rows: within K31_DECODE_SPLIT_MAX={SPLIT_MAX}"
+         + (f", below K31_BAND_BULK_MIN={BAND_BULK_MIN}" if BAND_N and BAND_BULK else ""))
 
 
 def _rows_per_request(runner) -> int:
