@@ -1,8 +1,10 @@
 #!/bin/bash
-# engine/k31.sh with docker, curl and nvidia-smi stubbed: K31_PROMPT_FOLD (k31_engine/fold.py). Unset or 0: nothing reaches
-# the engine and the command line is as before; 1: the engine gets K31_PROMPT_FOLD=1 and one line says so, the command
-# line otherwise the same, in the profiles with the RTX and without it, also from config.env; refused before anything
-# starts with CONTEXT=1M (not measured there) and for any other value. Nothing starts: the stubs log their arguments.
+# engine/k31.sh with docker, curl and nvidia-smi stubbed: K31_PROMPT_FOLD (k31_engine/fold.py), since 1.13 on in the
+# profiles with the RTX (fast.env) and off in those without it (fast-nortx.env). 0: nothing reaches the engine and the
+# command line is as 1.12's; 1: the engine gets K31_PROMPT_FOLD=1 and one line says so, the command line otherwise the
+# same; the environment wins over the profile in every profile, config.env's value is kept by the RTX profiles; with
+# CONTEXT=1M a profile's 1 is turned off with a plain line and an environment's 1 is refused before anything starts;
+# any other value is refused. Nothing starts: the stubs log their arguments.
 #   engine/tests/test_k31sh_fold.sh [WORKDIR]     (WORKDIR: an empty folder; default mktemp)
 set -u
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -55,31 +57,50 @@ pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAIL=1; }
 said() { case "$OUT" in *"$1"*) return 0;; esac; return 1; }
 strip() { echo "$1" | sed 's# -e K31_PROMPT_FOLD # #' | tr ' ' '\n' | grep -v '^$' | sort; }
-run unset default
+run zero default K31_PROMPT_FOLD=0
 BASE=$RUN
 { [ "$RC" = 0 ] && [ -n "$RUN" ] && ! has "K31_PROMPT_FOLD" && [ "$ENG" = "env engine FOLD=unset" ] && ! said "K31_PROMPT_FOLD"; } \
-  && pass "unset: nothing reaches the engine, no line" || fail "unset (rc $RC): $ENG"
-run zero default K31_PROMPT_FOLD=0
-{ [ "$RC" = 0 ] && [ "$ENG" = "env engine FOLD=unset" ] && [ "$(strip "$RUN")" = "$(strip "$BASE")" ]; } \
-  && pass "K31_PROMPT_FOLD=0: as unset (the command line the same)" || fail "zero (rc $RC): $ENG"
-for p in default fast nortx fast-nortx; do
-  run on-$p $p K31_PROMPT_FOLD=1
+  && pass "K31_PROMPT_FOLD=0: nothing reaches the engine, no line" || fail "zero (rc $RC): $ENG"
+for p in default fast quality quality8; do                # (the profiles with the RTX: fast.env sets it)
+  run def-$p $p
   { [ "$RC" = 0 ] && has "-e K31_PROMPT_FOLD " && [ "$ENG" = "env engine FOLD=1" ] \
     && said "K31_PROMPT_FOLD=1: a prompt's last 1-64 tokens are read with its last chunk"; } \
-    && pass "$p, K31_PROMPT_FOLD=1: the engine gets it, one line" || fail "$p on (rc $RC): $ENG $(echo "$OUT" | tail -1)"
-  [ $p = default ] && { [ "$(strip "$RUN")" = "$(strip "$BASE")" ] && pass "  the command line otherwise as without it" \
+    && pass "$p, nothing set: on (the profile), the engine gets it, one line" || fail "$p default (rc $RC): $ENG $(echo "$OUT" | tail -1)"
+  [ $p = default ] && { [ "$(strip "$RUN")" = "$(strip "$BASE")" ] && pass "  the command line otherwise as with 0" \
     || fail "on/off other differences: $(diff <(strip "$BASE") <(strip "$RUN") | head -6 | tr '\n' ' ')"; }
 done
-echo "K31_PROMPT_FOLD=1" >> "$W/repo/config.env"
-run cfg default
-{ [ "$RC" = 0 ] && [ "$ENG" = "env engine FOLD=1" ]; } && pass "K31_PROMPT_FOLD=1 in config.env: taken" || fail "cfg (rc $RC): $ENG"
-run envwins default K31_PROMPT_FOLD=0
-{ [ "$RC" = 0 ] && [ "$ENG" = "env engine FOLD=unset" ]; } && pass "config.env's 1, K31_PROMPT_FOLD=0 in the environment: off" \
+for p in nortx fast-nortx; do                              # (without the RTX: fast-nortx.env unsets it)
+  run def-$p $p
+  { [ "$RC" = 0 ] && ! has "K31_PROMPT_FOLD" && [ "$ENG" = "env engine FOLD=unset" ] && ! said "K31_PROMPT_FOLD"; } \
+    && pass "$p, nothing set: off (the profile), nothing reaches the engine" || fail "$p default (rc $RC): $ENG"
+done
+for p in default fast nortx fast-nortx; do
+  run on-$p $p K31_PROMPT_FOLD=1
+  { [ "$RC" = 0 ] && has "-e K31_PROMPT_FOLD " && [ "$ENG" = "env engine FOLD=1" ]; } \
+    && pass "$p, K31_PROMPT_FOLD=1 in the environment: on" || fail "$p on (rc $RC): $ENG $(echo "$OUT" | tail -1)"
+  run off-$p $p K31_PROMPT_FOLD=0
+  { [ "$RC" = 0 ] && [ "$ENG" = "env engine FOLD=unset" ]; } \
+    && pass "$p, K31_PROMPT_FOLD=0 in the environment: off" || fail "$p off (rc $RC): $ENG"
+done
+echo "K31_PROMPT_FOLD=0" >> "$W/repo/config.env"
+run cfg0 default
+{ [ "$RC" = 0 ] && [ "$ENG" = "env engine FOLD=unset" ]; } && pass "K31_PROMPT_FOLD=0 in config.env: kept by the profile (off)" \
+  || fail "cfg0 (rc $RC): $ENG"
+run envwins default K31_PROMPT_FOLD=1
+{ [ "$RC" = 0 ] && [ "$ENG" = "env engine FOLD=1" ]; } && pass "config.env's 0, K31_PROMPT_FOLD=1 in the environment: on" \
   || fail "envwins (rc $RC): $ENG"
 sed -i '/^K31_PROMPT_FOLD=/d' "$W/repo/config.env"
-run ctx default K31_PROMPT_FOLD=1 CONTEXT=1M
+run ctx default CONTEXT=1M
+{ [ "$RC" = 0 ] && [ -n "$RUN" ] && [ "$ENG" = "env engine FOLD=unset" ] && said "K31_PROMPT_FOLD: off with CONTEXT=1M"; } \
+  && pass "CONTEXT=1M, the profile's 1: off with a plain line, the start goes on" || fail "ctx (rc $RC): $ENG $(echo "$OUT" | tail -1)"
+echo "K31_PROMPT_FOLD=1" >> "$W/repo/config.env"
+run ctxcfg default CONTEXT=1M
+{ [ "$RC" = 0 ] && [ "$ENG" = "env engine FOLD=unset" ] && said "K31_PROMPT_FOLD: off with CONTEXT=1M"; } \
+  && pass "CONTEXT=1M, config.env's 1: off with a plain line" || fail "ctxcfg (rc $RC): $ENG"
+sed -i '/^K31_PROMPT_FOLD=/d' "$W/repo/config.env"
+run ctxon default K31_PROMPT_FOLD=1 CONTEXT=1M
 { [ "$RC" != 0 ] && [ -z "$RUN" ] && said "not offered with CONTEXT=1M"; } \
-  && pass "K31_PROMPT_FOLD=1 with CONTEXT=1M: refused before anything starts" || fail "ctx (rc $RC): $(echo "$OUT" | tail -1)"
+  && pass "K31_PROMPT_FOLD=1 in the environment with CONTEXT=1M: refused before anything starts" || fail "ctxon (rc $RC): $(echo "$OUT" | tail -1)"
 for bad in "K31_PROMPT_FOLD=2" "K31_PROMPT_FOLD=on" "K31_PROMPT_FOLD=01"; do
   run bad default $bad
   { [ "$RC" != 0 ] && [ -z "$RUN" ]; } && pass "$bad: refused before anything starts ($(echo "$OUT" | tail -1 | cut -c1-60))" \

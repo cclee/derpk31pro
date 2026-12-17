@@ -1,6 +1,6 @@
-"""K31_PROMPT_FOLD=1 (start-up; off by default): a prompt's last 1 to 64 tokens are read with the
-prompt's last piece, and the KDA state at the prompt's last 64-token boundary is saved from inside that piece
-(README, "Conversations that come back").
+"""K31_PROMPT_FOLD=1 (start-up; since 1.13 set by the profiles with the RTX): a prompt's last 1 to 64 tokens are
+read with the prompt's last piece, and the KDA state at the prompt's last 64-token boundary is saved from inside that
+piece (README, "Conversations that come back").
 
 Why. vLLM ends a prompt's last piece at its last 64-token boundary p = (n - 1) // 64 * 64 only to save the KDA state
 there for the next turn of the conversation (a prefix-cache hit at p), and reads the rest, ((n - 1) mod 64) + 1 tokens,

@@ -75,16 +75,25 @@ case "${CONTEXT:-}" in
     export K31_DRAFT_KV_HOST=${K31_DRAFT_KV_HOST:-1} ;;
   *) echo "CONTEXT=$CONTEXT: 256K (the default) or 1M"; exit 1 ;;
 esac
-# K31_PROMPT_FOLD (off by default; k31_engine/fold.py): 1 reads a prompt's last 1-64 tokens with its last chunk and saves
-# the state of the linear-attention layers at its last 64-token boundary from inside that chunk, where the next turn's
-# prefix-cache hit lands, instead of reading those tokens in a forward of their own (a next turn's first token comes
-# sooner). Not with CONTEXT=1M (not measured there).
+# K31_PROMPT_FOLD (k31_engine/fold.py; since 1.13 on in the profiles with the RTX, fast.env, and off in those without
+# it, fast-nortx.env): 1 reads a prompt's last 1-64 tokens with its last chunk and saves the state of the
+# linear-attention layers at its last 64-token boundary from inside that chunk, where the next turn's prefix-cache hit
+# lands, instead of reading those tokens in a forward of their own (a next turn's first token comes sooner). Not with
+# CONTEXT=1M (not measured there): a profile's or config.env's 1 is turned off there with a plain line; asked for in
+# the environment, it is refused.
 case "${K31_PROMPT_FOLD:-0}" in
   0) unset K31_PROMPT_FOLD ;;                          # (the engine's default: nothing passed, the command line as before)
-  1) case "${CONTEXT:-}" in 1M|1m) echo "K31_PROMPT_FOLD=1 is not offered with CONTEXT=1M (not measured there): leave it unset or 0"; exit 1 ;; esac
-     export K31_PROMPT_FOLD
-     FOLD_NOTE="K31_PROMPT_FOLD=1: a prompt's last 1-64 tokens are read with its last chunk, the state at its last 64-token boundary saved from inside it" ;;
-  *) echo "K31_PROMPT_FOLD=$K31_PROMPT_FOLD: 0 (off, the default) or 1"; exit 1 ;;
+  1) case "${CONTEXT:-}" in
+       1M|1m)
+         if [[ "$_caller" == *"declare -x K31_PROMPT_FOLD="* ]]; then
+           echo "K31_PROMPT_FOLD=1 is not offered with CONTEXT=1M (not measured there): leave it unset or 0"; exit 1
+         fi
+         unset K31_PROMPT_FOLD
+         FOLD_NOTE="K31_PROMPT_FOLD: off with CONTEXT=1M (measured at 256K only)" ;;
+       *) export K31_PROMPT_FOLD
+          FOLD_NOTE="K31_PROMPT_FOLD=1: a prompt's last 1-64 tokens are read with its last chunk, the state at its last 64-token boundary saved from inside it" ;;
+     esac ;;
+  *) echo "K31_PROMPT_FOLD=$K31_PROMPT_FOLD: 0 (off) or 1 (the profiles with the RTX)"; exit 1 ;;
 esac
 # fp8i4: the index keys in MXFP4 (68 B a token and layer: vLLM's indexer_kv_dtype mxfp4; the engine's own prologue
 # writes them, k31_engine/dsa_fused.py), the latent as fp8.
