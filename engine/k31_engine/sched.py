@@ -46,6 +46,11 @@ from . import flags
 
 _LOG = lambda m: sys.stderr.write(f"K31 {m}\n")      # noqa: E731
 KEEP = 1024                                          # requests remembered (the oldest half goes when full)
+# K31_PROMPT_FOLD=1 (fold.py: its split rule sits inside this one): a capped chunk that would leave at most one prefix
+# unit (64 tokens) of the prompt is offered whole, so that the fold reads the prompt to its end in that chunk instead
+# of a second forward for those few tokens (vLLM's own rule still stops it at the prompt's last 64-token boundary when
+# the fold does not apply: the same chunk as the cap's)
+FOLD = os.environ.get("K31_PROMPT_FOLD", "0") == "1"
 
 
 def _ints(v) -> tuple:
@@ -166,6 +171,10 @@ def wrap(orig, cap, rows, least: int = 0, live=None, free=None):
         n = num_new_tokens
         if total - seen[rid] > least:                                # enough rows of its own
             n = capped(start, seen[rid], num_new_tokens, cap, rows)
+        if n < num_new_tokens and FOLD and request.num_tokens == request.num_prompt_tokens \
+                and start + num_new_tokens >= request.num_prompt_tokens \
+                and request.num_prompt_tokens - (start + n) <= int(getattr(self, "hash_block_size", 0) or 0):
+            n = num_new_tokens                                       # (the fold's: one chunk to the prompt's end)
         if n < num_new_tokens:
             biggest = self.max_num_scheduled_tokens
             thr = self.scheduler_config.long_prefill_token_threshold

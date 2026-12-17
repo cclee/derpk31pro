@@ -2820,6 +2820,19 @@ if os.environ.get("K31_SSM_CHECK", "0") == "1":
         _prev = PATCHES.get(_name)
         PATCHES[_name] = _fn if _prev is None else (lambda m, _a=_prev, _b=_fn: (_a(m), _b(m)))
 
+# K31_PROMPT_FOLD=1 (fold.py): a prompt's last 1-64 tokens read with its last piece, the KDA state at its last 64-token
+# boundary saved from inside it: the scheduler's split rule (its innermost wrapper, under K31_PROMPT_FIRST_CHUNK's) and
+# schedule (its outermost), the KDA groups' managers, the model runner and vLLM's checkpoint metadata
+if os.environ.get("K31_PROMPT_FOLD", "0") == "1":
+    from . import fold as _fold
+    _sc = "vllm.v1.core.sched.scheduler"
+    PATCHES[_sc] = lambda m, _a=PATCHES.get(_sc): (_fold.patch_split(m), _a(m) if _a is not None else None,
+                                                    _fold.patch_schedule(m))
+    for _name, _fn in (("vllm.v1.core.single_type_kv_cache_manager", _fold.patch_manager),
+                       ("vllm.model_executor.layers.mamba.checkpoint", _fold.patch_checkpoint),
+                       ("vllm.v1.worker.gpu.model_runner", _fold.patch_runner)):
+        _prev = PATCHES.get(_name)
+        PATCHES[_name] = _fn if _prev is None else (lambda m, _a=_prev, _b=_fn: (_a(m), _b(m)))
 
 class _Finder(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path, target=None):
